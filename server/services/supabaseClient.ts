@@ -1,0 +1,198 @@
+import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import dns from 'node:dns/promises';
+
+export interface SupabaseHealthStatus {
+  configured: boolean;
+  reachable: boolean;
+  host?: string;
+  reason?: string;
+  checkedAt: number;
+}
+
+const HEALTH_CHECK_TTL_MS = 60_000;
+
+let supabaseInstance: SupabaseClient | null = null;
+let healthStatus: SupabaseHealthStatus = {
+  configured: false,
+  reachable: false,
+  checkedAt: 0,
+};
+let pendingCheck: Promise<SupabaseHealthStatus> | null = null;
+let loggedUnreachableWarning = false;
+
+export function isSupabaseNetworkError(err: any): boolean {
+  if (!err) return false;
+  const text = [
+    err.message,
+    err.details,
+    err.hint,
+    err.code,
+    err.cause?.code,
+    err.cause?.message,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|EHOSTUNREACH|UND_ERR_CONNECT_TIMEOUT|network/i.test(
+    text
+  );
+}
+
+export function markSupabaseUnreachable(reason?: string) {
+  healthStatus = {
+    ...healthStatus,
+    reachable: false,
+    reason: reason || 'Supabase host unreachable',
+    checkedAt: Date.now(),
+  };
+  if (!loggedUnreachableWarning) {
+    loggedUnreachableWarning = true;
+    console.warn(
+      `[Supabase] Banco de dados indisponível (${healthStatus.host || 'SUPABASE_URL'}): ${healthStatus.reason}. Verifique se o projeto Supabase está ativo e se SUPABASE_URL está correta.`
+    );
+  }
+}
+
+export function isSupabaseConfigured(): boolean {
+  const url = process.env.SUPABASE_URL?.trim();
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  return Boolean(url && key);
+}
+
+export function getSupabaseStatus(): SupabaseHealthStatus {
+  return { ...healthStatus };
+}
+
+export async function checkSupabaseConnectivity(force = false): Promise<SupabaseHealthStatus> {
+  const url = process.env.SUPABASE_URL?.trim();
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+
+  if (!url || !key) {
+    healthStatus = {
+      configured: false,
+      reachable: false,
+      reason: 'SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY não configurados',
+      checkedAt: Date.now(),
+    };
+    return healthStatus;
+  }
+
+  const now = Date.now();
+  if (!force && healthStatus.checkedAt > 0 && now - healthStatus.checkedAt < HEALTH_CHECK_TTL_MS) {
+    return healthStatus;
+  }
+
+  if (pendingCheck) {
+    return pendingCheck;
+  }
+
+  pendingCheck = (async () => {
+    let hostname = '';
+    try {
+      const parsed = new URL(url);
+      hostname = parsed.hostname;
+    } catch {
+      healthStatus = {
+        configured: false,
+        reachable: false,
+        reason: 'SUPABASE_URL inválida',
+        checkedAt: Date.now(),
+      };
+      return healthStatus;
+    }
+
+    try {
+      await dns.lookup(hostname);
+      healthStatus = {
+        configured: true,
+        reachable: true,
+        host: hostname,
+        checkedAt: Date.now(),
+      };
+      loggedUnreachableWarning = false;
+    } catch (dnsErr: any) {
+      healthStatus = {
+        configured: true,
+        reachable: false,
+        host: hostname,
+        reason: `DNS ${dnsErr?.code || 'ENOTFOUND'} para ${hostname}`,
+        checkedAt: Date.now(),
+      };
+      if (!loggedUnreachableWarning) {
+        loggedUnreachableWarning = true;
+        console.warn(
+          `[Supabase] Host ${hostname} não pôde ser resolvido (${dnsErr?.code || 'ENOTFOUND'}). O servidor continuará operando em modo resiliente até que o projeto Supabase esteja ativo.`
+        );
+      }
+    }
+
+    return healthStatus;
+  })();
+
+  try {
+    return await pendingCheck;
+  } finally {
+    pendingCheck = null;
+  }
+}
+
+const safeSupabaseFetch: typeof fetch = async (input, init) => {
+  try {
+    return await fetch(input, init);
+  } catch (err: any) {
+    const code = err?.cause?.code || err?.code || 'NETWORK_ERROR';
+    markSupabaseUnreachable(`${code}: ${err?.message || 'fetch failed'}`);
+    return new Response(
+      JSON.stringify({
+        code: 'SUPABASE_UNREACHABLE',
+        message: 'Banco de dados Supabase indisponível no momento.',
+        details: code,
+      }),
+      {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      }
+    );
+  }
+};
+
+export async function initSupabaseClient(): Promise<SupabaseClient | null> {
+  const status = await checkSupabaseConnectivity(true);
+  if (!status.configured || !status.reachable) {
+    return null;
+  }
+  return getSupabase();
+}
+
+export function getSupabase(): SupabaseClient | null {
+  const url = process.env.SUPABASE_URL?.trim();
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+
+  if (!url || !key) {
+    return null;
+  }
+
+  // Trigger background refresh if TTL expired while previously unreachable
+  const now = Date.now();
+  if (healthStatus.checkedAt === 0 || now - healthStatus.checkedAt >= HEALTH_CHECK_TTL_MS) {
+    void checkSupabaseConnectivity(false);
+  }
+
+  if (!healthStatus.reachable) {
+    return null;
+  }
+
+  if (!supabaseInstance) {
+    supabaseInstance = createClient(url, key, {
+      global: {
+        fetch: safeSupabaseFetch,
+      },
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    });
+  }
+
+  return supabaseInstance;
+}
