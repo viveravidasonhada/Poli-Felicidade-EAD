@@ -49,8 +49,8 @@ export const SEED_EXPERIENCES = [
             media_duration_seconds: 400,
             is_free_preview: false,
             order_index: 3,
-          }
-        ]
+          },
+        ],
       },
       {
         id: 102,
@@ -78,10 +78,10 @@ export const SEED_EXPERIENCES = [
             media_duration_seconds: 300,
             is_free_preview: false,
             order_index: 5,
-          }
-        ]
-      }
-    ]
+          },
+        ],
+      },
+    ],
   },
   {
     id: 2,
@@ -120,8 +120,8 @@ export const SEED_EXPERIENCES = [
             media_duration_seconds: 900,
             is_free_preview: true,
             order_index: 2,
-          }
-        ]
+          },
+        ],
       },
       {
         id: 202,
@@ -137,10 +137,10 @@ export const SEED_EXPERIENCES = [
             media_duration_seconds: 720,
             is_free_preview: true,
             order_index: 3,
-          }
-        ]
-      }
-    ]
+          },
+        ],
+      },
+    ],
   },
   {
     id: 3,
@@ -181,10 +181,10 @@ export const SEED_EXPERIENCES = [
             media_duration_seconds: 600,
             is_free_preview: false,
             order_index: 2,
-          }
-        ]
-      }
-    ]
+          },
+        ],
+      },
+    ],
   },
   {
     id: 4,
@@ -226,10 +226,10 @@ export const SEED_EXPERIENCES = [
             media_duration_seconds: 300,
             is_free_preview: false,
             order_index: 2,
-          }
-        ]
-      }
-    ]
+          },
+        ],
+      },
+    ],
   },
   {
     id: 5,
@@ -270,10 +270,10 @@ export const SEED_EXPERIENCES = [
             media_duration_seconds: 900,
             is_free_preview: false,
             order_index: 2,
-          }
-        ]
-      }
-    ]
+          },
+        ],
+      },
+    ],
   },
   {
     id: 6,
@@ -313,9 +313,9 @@ export const SEED_EXPERIENCES = [
             media_duration_seconds: 500,
             is_free_preview: true,
             order_index: 2,
-          }
-        ]
-      }
-    ]
-  }
+          },
+        ],
+      },
+    ],
+  },
 ];

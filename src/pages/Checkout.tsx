@@ -321,6 +321,11 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
           activeUser = regResult.user;
           onLogin(regResult.user);
           activeToken = getStoredAuthToken();
+        } else if (regResult.needsEmailConfirmation) {
+          throw new Error(
+            regResult.message ||
+              'Confirme o link enviado para o seu e-mail e faça login para concluir a compra.'
+          );
         } else {
           throw new Error(regResult.error || 'Falha no cadastro da aluna');
         }

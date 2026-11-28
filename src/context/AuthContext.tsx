@@ -1,360 +1,478 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { setActiveAuthToken } from '../lib/api';
 import { User } from '../App';
+
+export interface AuthActionResult {
+  success: boolean;
+  error?: string;
+  message?: string;
+  user?: User;
+  needsEmailConfirmation?: boolean;
+  emailNotConfirmed?: boolean;
+}
 
 interface AuthContextType {
   user: User | null;
   token: string | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<{ success: boolean; error?: string; user?: User }>;
-  registerFree: (name: string, email: string, password: string) => Promise<{ success: boolean; error?: string; user?: User }>;
-  resetPassword: (email: string) => Promise<{ success: boolean; error?: string }>;
+  isPasswordRecovery: boolean;
+  login: (email: string, password: string) => Promise<AuthActionResult>;
+  registerFree: (name: string, email: string, password: string) => Promise<AuthActionResult>;
+  resendConfirmationEmail: (email: string) => Promise<AuthActionResult>;
+  resetPassword: (email: string) => Promise<AuthActionResult>;
+  updatePassword: (newPassword: string) => Promise<AuthActionResult>;
+  clearPasswordRecovery: () => void;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+function clearLegacyLocalStorage() {
+  try {
+    localStorage.removeItem('ead_token');
+    localStorage.removeItem('sb_auth_token');
+    localStorage.removeItem('ead_user');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function translateSupabaseAuthError(message?: string): { message: string; emailNotConfirmed?: boolean } {
+  const lower = (message || '').toLowerCase();
+  if (lower.includes('email not confirmed')) {
+    return {
+      message: 'Seu e-mail ainda não foi confirmado. Verifique sua caixa de entrada ou clique abaixo para reenviar o link.',
+      emailNotConfirmed: true,
+    };
+  }
+  if (lower.includes('invalid login credentials')) {
+    return { message: 'E-mail ou senha inválidos. Verifique suas credenciais e tente novamente.' };
+  }
+  if (lower.includes('user already registered') || lower.includes('already registered')) {
+    return { message: 'Este e-mail já está cadastrado. Faça login ou recupere sua senha para continuar.' };
+  }
+  if (lower.includes('password should be at least')) {
+    return { message: 'A senha deve ter pelo menos 6 caracteres.' };
+  }
+  if (lower.includes('rate limit') || lower.includes('too many requests')) {
+    return { message: 'Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.' };
+  }
+  if (lower.includes('same password')) {
+    return { message: 'A nova senha deve ser diferente da senha anterior.' };
+  }
+  return { message: message || 'Não foi possível concluir a autenticação. Tente novamente.' };
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(() => {
+  const [user, setUser] = useState<User | null>(null);
+  const [token, setToken] = useState<string | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(() => {
     try {
-      const saved = localStorage.getItem('ead_user');
-      return saved ? JSON.parse(saved) : null;
+      const params = new URLSearchParams(window.location.search);
+      return params.get('mode') === 'reset' || window.location.hash.includes('type=recovery');
     } catch {
-      return null;
+      return false;
     }
   });
 
-  const [token, setToken] = useState<string | null>(() => {
-    return localStorage.getItem('ead_token') || null;
-  });
+  const clearSessionState = useCallback(() => {
+    setActiveAuthToken(null);
+    setToken(null);
+    setUser(null);
+    clearLegacyLocalStorage();
+  }, []);
 
-  const [loading, setLoading] = useState<boolean>(true);
+  const syncCurrentUser = useCallback(
+    async (
+      authToken: string,
+      options?: { useSyncEndpoint?: boolean; preferredName?: string }
+    ): Promise<{ ok: boolean; user?: User; error?: string; code?: string }> => {
+      if (!authToken) {
+        setLoading(false);
+        return { ok: false, error: 'Sessão não identificada.' };
+      }
 
-  // Sincroniza o usuário atual com o backend usando o token Bearer
-  const syncCurrentUser = async (authToken?: string) => {
-    const activeToken = authToken || token;
-    if (!activeToken) {
+      try {
+        const endpoint = options?.useSyncEndpoint ? '/api/auth/sync-profile' : '/api/auth/me';
+        const res = await fetch(endpoint, {
+          method: options?.useSyncEndpoint ? 'POST' : 'GET',
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+            ...(options?.useSyncEndpoint ? { 'Content-Type': 'application/json' } : {}),
+          },
+          ...(options?.useSyncEndpoint ? { body: JSON.stringify({ name: options.preferredName }) } : {}),
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          const fullUser: User = {
+            id: data.user.id,
+            name: data.user.name || data.profile?.name,
+            email: data.user.email,
+            role: data.user.role || 'student',
+            xp: data.profile?.xp ?? data.user.xp ?? 0,
+            avatar_url: data.profile?.avatar_url || data.user.avatar_url,
+          };
+          setActiveAuthToken(authToken);
+          setToken(authToken);
+          setUser(fullUser);
+          return { ok: true, user: fullUser };
+        }
+
+        const errData = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 403) {
+          clearSessionState();
+          if (isSupabaseConfigured && res.status === 403) {
+            await supabase.auth.signOut().catch(() => {});
+          }
+        }
+        return {
+          ok: false,
+          error: errData.error || 'Não foi possível validar sua sessão.',
+          code: errData.code,
+        };
+      } catch {
+        return {
+          ok: false,
+          error: 'Não foi possível conectar ao servidor. Verifique sua conexão e tente novamente.',
+        };
+      } finally {
+        setLoading(false);
+      }
+    },
+    [clearSessionState]
+  );
+
+  useEffect(() => {
+    // Limpa chaves legadas de sessões antigas para manter apenas o gerenciador oficial do Supabase Auth
+    clearLegacyLocalStorage();
+
+    if (!isSupabaseConfigured) {
       setLoading(false);
       return;
     }
 
-    try {
-      const res = await fetch('/api/auth/me', {
-        headers: {
-          'Authorization': `Bearer ${activeToken}`,
-        },
-      });
+    let mounted = true;
 
-      if (res.ok) {
-        const data = await res.json();
-        const fullUser: User = {
-          id: data.user.id,
-          name: data.user.name || data.profile?.name,
-          email: data.user.email,
-          role: data.user.role || 'student',
-          xp: data.profile?.xp || data.user.xp || 0,
-          avatar_url: data.profile?.avatar_url || data.user.avatar_url,
-        };
-        setUser(fullUser);
-        localStorage.setItem('ead_user', JSON.stringify(fullUser));
-      } else if (res.status === 401) {
-        setToken(null);
-        setUser(null);
-        localStorage.removeItem('ead_token');
-        localStorage.removeItem('sb_auth_token');
-        localStorage.removeItem('ead_user');
-      }
-    } catch (err) {
-      console.warn('Erro ao sincronizar usuário:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
+    const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if (!mounted) return;
 
-  useEffect(() => {
-    // 1. Escuta mudanças de autenticação do Supabase (quando configurado)
-    if (isSupabaseConfigured) {
-      try {
-        const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
-          if (session?.access_token) {
-            setToken(session.access_token);
-            localStorage.setItem('ead_token', session.access_token);
-            localStorage.setItem('sb_auth_token', session.access_token);
-            await syncCurrentUser(session.access_token);
-          } else if (event === 'SIGNED_OUT') {
-            setToken(null);
-            localStorage.removeItem('ead_token');
-            localStorage.removeItem('sb_auth_token');
-            setUser(null);
-            localStorage.removeItem('ead_user');
-          }
-        });
-
-        // 2. Checa sessão inicial
-        supabase.auth.getSession().then(({ data: { session } }) => {
-          if (session?.access_token) {
-            setToken(session.access_token);
-            localStorage.setItem('ead_token', session.access_token);
-            localStorage.setItem('sb_auth_token', session.access_token);
-            syncCurrentUser(session.access_token);
-          } else {
-            setLoading(false);
-          }
-        }).catch(() => {
-          setLoading(false);
-        });
-
-        return () => {
-          authListener.subscription.unsubscribe();
-        };
-      } catch (err) {
-        console.warn('Supabase Auth listener não inicializado:', err);
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+        if (session?.access_token) {
+          setActiveAuthToken(session.access_token);
+          setToken(session.access_token);
+        }
         setLoading(false);
+        return;
       }
-    } else {
-      // Se Supabase Auth não estiver configurado no frontend, mantém sessão local do usuário
-      if (token) {
-        syncCurrentUser(token);
+
+      if (event === 'SIGNED_OUT') {
+        setIsPasswordRecovery(false);
+        clearSessionState();
+        setLoading(false);
+        return;
+      }
+
+      if (session?.access_token) {
+        setActiveAuthToken(session.access_token);
+        setToken(session.access_token);
+        const recoveryActive =
+          window.location.search.includes('mode=reset') || window.location.hash.includes('type=recovery');
+        if (!recoveryActive) {
+          await syncCurrentUser(session.access_token);
+        } else {
+          setIsPasswordRecovery(true);
+          setLoading(false);
+        }
       } else {
         setLoading(false);
       }
-    }
-  }, []);
+    });
 
-  // Login Seguro com Supabase Auth + Fallback Transicional
-  const login = async (email: string, password: string) => {
-    setLoading(true);
-    let sbSessionToken: string | null = null;
+    supabase.auth
+      .getSession()
+      .then(async ({ data: { session } }) => {
+        if (!mounted) return;
+        const recoveryActive =
+          window.location.search.includes('mode=reset') || window.location.hash.includes('type=recovery');
 
-    // 1. Tenta autenticação via Supabase Auth se configurado
-    if (isSupabaseConfigured) {
-      try {
-        const { data: sbData, error: sbError } = await supabase.auth.signInWithPassword({
-          email,
-          password,
-        });
-
-        if (sbError) {
-          console.warn('[Supabase Auth] Mensagem de signIn:', sbError.message);
-        } else if (sbData?.session?.access_token) {
-          sbSessionToken = sbData.session.access_token;
-        }
-      } catch (err: any) {
-        console.warn('[Supabase Auth] Falha de conexão externa:', err?.message);
-      }
-    }
-
-    // 2. Se obteve token do Supabase, sincroniza com /api/auth/me
-    if (sbSessionToken) {
-      try {
-        const meRes = await fetch('/api/auth/me', {
-          headers: { 'Authorization': `Bearer ${sbSessionToken}` },
-        });
-
-        if (meRes.ok) {
-          const meData = await meRes.json();
-          const authUser: User = {
-            id: meData.user.id,
-            name: meData.user.name || meData.profile?.name || email.split('@')[0],
-            email: meData.user.email,
-            role: meData.user.role || 'student',
-            xp: meData.profile?.xp || 0,
-            avatar_url: meData.profile?.avatar_url,
-          };
-          setToken(sbSessionToken);
-          localStorage.setItem('ead_token', sbSessionToken);
-          localStorage.setItem('sb_auth_token', sbSessionToken);
-          setUser(authUser);
-          localStorage.setItem('ead_user', JSON.stringify(authUser));
-          setLoading(false);
-          return { success: true, user: authUser };
-        }
-      } catch (err) {
-        console.warn('Erro ao chamar /api/auth/me:', err);
-      }
-    }
-
-    // 3. Fallback para verificação no backend (/api/auth/login)
-    try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
-      });
-
-      if (res.ok) {
-        const backendData = await res.json();
-        const issuedToken = sbSessionToken || backendData.token;
-        if (!issuedToken) {
-          setLoading(false);
-          return { success: false, error: 'Falha ao iniciar sessão autenticada.' };
-        }
-        const backendUser: User = {
-          id: backendData.id,
-          name: backendData.name,
-          email: backendData.email,
-          role: backendData.role || 'student',
-          xp: backendData.xp || 0,
-          avatar_url: backendData.avatar_url,
-        };
-        setToken(issuedToken);
-        localStorage.setItem('ead_token', issuedToken);
-        localStorage.setItem('sb_auth_token', issuedToken);
-        setUser(backendUser);
-        localStorage.setItem('ead_user', JSON.stringify(backendUser));
-        setLoading(false);
-        return { success: true, user: backendUser };
-      }
-
-      const errData = await res.json().catch(() => ({}));
-      setLoading(false);
-      return {
-        success: false,
-        error: errData.error || 'E-mail ou senha incorretos. Verifique suas credenciais.'
-      };
-    } catch (err: any) {
-      setLoading(false);
-      console.error('Erro na chamada /api/auth/login:', err);
-      return {
-        success: false,
-        error: 'Não foi possível conectar ao servidor. Verifique sua conexão e tente novamente.'
-      };
-    }
-  };
-
-  // Cadastro Gratuito com Supabase Auth + Fallback Transicional
-  const registerFree = async (name: string, email: string, password: string) => {
-    setLoading(true);
-    let sbSessionToken: string | null = null;
-    let sbUserId: string | null = null;
-
-    // 1. Tenta criar conta via Supabase Auth (se configurado)
-    if (isSupabaseConfigured) {
-      try {
-        const { data: sbData, error: sbError } = await supabase.auth.signUp({
-          email,
-          password,
-          options: {
-            data: { name },
-          },
-        });
-
-        if (sbError) {
-          console.warn('[Supabase Auth] Aviso no signUp:', sbError.message);
-          if (sbError.message.includes('already registered') || sbError.message.includes('User already registered')) {
+        if (session?.access_token) {
+          setActiveAuthToken(session.access_token);
+          setToken(session.access_token);
+          if (recoveryActive) {
+            setIsPasswordRecovery(true);
             setLoading(false);
-            return { success: false, error: 'Este e-mail já está cadastrado. Faça login para continuar.' };
+          } else {
+            await syncCurrentUser(session.access_token);
           }
-        } else if (sbData?.session?.access_token) {
-          sbSessionToken = sbData.session.access_token;
-          sbUserId = sbData.user?.id || null;
-        }
-      } catch (err: any) {
-        console.warn('[Supabase Auth] Falha externa no signUp:', err?.message);
-      }
-    }
-
-    // 2. Sincroniza / cadastra na API do backend (Express + PostgreSQL users/profiles)
-    try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (sbSessionToken) {
-        headers['Authorization'] = `Bearer ${sbSessionToken}`;
-      }
-
-      const res = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          name,
-          email,
-          password,
-          auth_user_id: sbUserId,
-        }),
-      });
-
-      if (res.ok) {
-        const registeredData = await res.json();
-        const issuedToken = sbSessionToken || registeredData.token;
-        if (!issuedToken) {
+        } else {
           setLoading(false);
-          return { success: false, error: 'Falha ao iniciar sessão autenticada.' };
         }
-        const registeredUser: User = {
-          id: registeredData.id,
-          name: registeredData.name,
-          email: registeredData.email,
-          role: registeredData.role || 'student',
-          xp: registeredData.xp || 0,
-          avatar_url: registeredData.avatar_url,
-        };
-        setToken(issuedToken);
-        localStorage.setItem('ead_token', issuedToken);
-        localStorage.setItem('sb_auth_token', issuedToken);
-        setUser(registeredUser);
-        localStorage.setItem('ead_user', JSON.stringify(registeredUser));
-        setLoading(false);
-        return { success: true, user: registeredUser };
-      }
-
-      const errData = await res.json().catch(() => ({}));
-      setLoading(false);
-      return {
-        success: false,
-        error: errData.error || 'Não foi possível criar sua conta neste momento. Tente novamente em instantes.'
-      };
-    } catch (err: any) {
-      setLoading(false);
-      console.error('Erro na chamada /api/auth/register:', err);
-      return {
-        success: false,
-        error: 'Não foi possível conectar ao servidor. Verifique sua conexão e tente novamente.'
-      };
-    }
-  };
-
-  // Recuperação de Senha
-  const resetPassword = async (email: string) => {
-    try {
-      if (isSupabaseConfigured) {
-        const { error } = await supabase.auth.resetPasswordForEmail(email, {
-          redirectTo: `${window.location.origin}/login?mode=reset`,
-        });
-        if (!error) return { success: true };
-      }
-
-      const res = await fetch('/api/auth/reset-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email }),
+      })
+      .catch(() => {
+        if (mounted) setLoading(false);
       });
-      if (res.ok) return { success: true };
-      return { success: true };
-    } catch (err: any) {
-      console.warn('Erro no resetPassword:', err);
-      return { success: true };
+
+    return () => {
+      mounted = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, [clearSessionState, syncCurrentUser]);
+
+  const login = async (email: string, password: string): Promise<AuthActionResult> => {
+    if (!isSupabaseConfigured) {
+      return {
+        success: false,
+        error: 'Supabase Auth não configurado neste ambiente (verifique VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY).',
+      };
+    }
+
+    setLoading(true);
+    try {
+      const cleanEmail = email.trim().toLowerCase();
+      const { data: sbData, error: sbError } = await supabase.auth.signInWithPassword({
+        email: cleanEmail,
+        password,
+      });
+
+      if (sbError) {
+        const translated = translateSupabaseAuthError(sbError.message);
+        setLoading(false);
+        return {
+          success: false,
+          error: translated.message,
+          emailNotConfirmed: translated.emailNotConfirmed,
+        };
+      }
+
+      const accessToken = sbData?.session?.access_token;
+      if (!accessToken) {
+        setLoading(false);
+        return {
+          success: false,
+          error: 'Não foi possível iniciar sessão autenticada. Verifique se seu e-mail foi confirmado.',
+          emailNotConfirmed: true,
+        };
+      }
+
+      const syncRes = await syncCurrentUser(accessToken);
+      if (syncRes.ok && syncRes.user) {
+        return { success: true, user: syncRes.user };
+      }
+
+      return {
+        success: false,
+        error: syncRes.error || 'Não foi possível carregar seu perfil.',
+        emailNotConfirmed: syncRes.code === 'EMAIL_NOT_VERIFIED',
+      };
+    } catch {
+      setLoading(false);
+      return {
+        success: false,
+        error: 'Não foi possível conectar ao serviço de autenticação. Tente novamente.',
+      };
     }
   };
 
-  // Logout Seguro
+  const registerFree = async (name: string, email: string, password: string): Promise<AuthActionResult> => {
+    if (!isSupabaseConfigured) {
+      return {
+        success: false,
+        error: 'Supabase Auth não configurado neste ambiente (verifique VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY).',
+      };
+    }
+
+    setLoading(true);
+    try {
+      const cleanEmail = email.trim().toLowerCase();
+      const cleanName = name.trim();
+      const redirectUrl = `${window.location.origin}/login?confirmed=1`;
+
+      const { data: sbData, error: sbError } = await supabase.auth.signUp({
+        email: cleanEmail,
+        password,
+        options: {
+          data: { name: cleanName },
+          emailRedirectTo: redirectUrl,
+        },
+      });
+
+      if (sbError) {
+        const translated = translateSupabaseAuthError(sbError.message);
+        setLoading(false);
+        return { success: false, error: translated.message };
+      }
+
+      // Supabase retorna identities vazio quando o e-mail já existe e a proteção contra enumeração está ativa
+      if (sbData?.user && Array.isArray(sbData.user.identities) && sbData.user.identities.length === 0) {
+        setLoading(false);
+        return {
+          success: false,
+          error: 'Este e-mail já está cadastrado. Faça login ou utilize "Esqueceu a senha?" para acessar sua conta.',
+        };
+      }
+
+      const accessToken = sbData?.session?.access_token;
+      if (!accessToken) {
+        setLoading(false);
+        return {
+          success: true,
+          needsEmailConfirmation: true,
+          message:
+            'Cadastro realizado! Enviamos um link de confirmação para o seu e-mail. Confirme seu e-mail para liberar seu acesso à plataforma.',
+        };
+      }
+
+      const syncRes = await syncCurrentUser(accessToken, {
+        useSyncEndpoint: true,
+        preferredName: cleanName,
+      });
+
+      if (syncRes.ok && syncRes.user) {
+        return { success: true, user: syncRes.user };
+      }
+
+      if (syncRes.code === 'EMAIL_NOT_VERIFIED') {
+        return {
+          success: true,
+          needsEmailConfirmation: true,
+          message:
+            'Cadastro criado! Confirme seu e-mail através do link enviado para sua caixa de entrada antes de entrar.',
+        };
+      }
+
+      return {
+        success: false,
+        error: syncRes.error || 'Não foi possível sincronizar seu perfil neste momento.',
+      };
+    } catch {
+      setLoading(false);
+      return {
+        success: false,
+        error: 'Não foi possível concluir o cadastro. Verifique sua conexão e tente novamente.',
+      };
+    }
+  };
+
+  const resendConfirmationEmail = async (email: string): Promise<AuthActionResult> => {
+    if (!isSupabaseConfigured) {
+      return {
+        success: false,
+        error: 'Supabase Auth não configurado neste ambiente.',
+      };
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) {
+      return { success: false, error: 'Informe seu e-mail para reenviar a confirmação.' };
+    }
+
+    try {
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email: cleanEmail,
+        options: {
+          emailRedirectTo: `${window.location.origin}/login?confirmed=1`,
+        },
+      });
+      if (error) {
+        return { success: false, error: translateSupabaseAuthError(error.message).message };
+      }
+      return {
+        success: true,
+        message: 'Reenviamos o link de confirmação! Verifique sua caixa de entrada e a pasta de spam.',
+      };
+    } catch {
+      return { success: false, error: 'Erro ao reenviar o e-mail de confirmação. Tente novamente.' };
+    }
+  };
+
+  const resetPassword = async (email: string): Promise<AuthActionResult> => {
+    if (!isSupabaseConfigured) {
+      return {
+        success: false,
+        error: 'Supabase Auth não configurado neste ambiente.',
+      };
+    }
+
+    try {
+      const cleanEmail = email.trim().toLowerCase();
+      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+        redirectTo: `${window.location.origin}/login?mode=reset`,
+      });
+      if (error) {
+        return { success: false, error: translateSupabaseAuthError(error.message).message };
+      }
+      return {
+        success: true,
+        message: 'Se o e-mail estiver cadastrado, enviamos um link seguro para redefinição da sua senha.',
+      };
+    } catch {
+      return { success: false, error: 'Não foi possível enviar o e-mail de recuperação. Tente novamente.' };
+    }
+  };
+
+  const updatePassword = async (newPassword: string): Promise<AuthActionResult> => {
+    if (!isSupabaseConfigured) {
+      return { success: false, error: 'Supabase Auth não configurado neste ambiente.' };
+    }
+
+    try {
+      const { data, error } = await supabase.auth.updateUser({ password: newPassword });
+      if (error) {
+        return { success: false, error: translateSupabaseAuthError(error.message).message };
+      }
+
+      setIsPasswordRecovery(false);
+      const { data: sessionData } = await supabase.auth.getSession();
+      const activeToken = sessionData?.session?.access_token;
+      if (activeToken) {
+        const syncRes = await syncCurrentUser(activeToken);
+        if (syncRes.ok && syncRes.user) {
+          return {
+            success: true,
+            user: syncRes.user,
+            message: 'Senha atualizada com sucesso!',
+          };
+        }
+      }
+
+      return {
+        success: Boolean(data?.user),
+        message: 'Senha atualizada com sucesso! Agora você já pode entrar com sua nova senha.',
+      };
+    } catch {
+      return { success: false, error: 'Erro ao atualizar a senha. Solicite um novo link de recuperação.' };
+    }
+  };
+
+  const clearPasswordRecovery = () => {
+    setIsPasswordRecovery(false);
+  };
+
   const logout = async () => {
     if (isSupabaseConfigured) {
       try {
         await supabase.auth.signOut();
-      } catch (err) {
-        console.warn('Erro ao deslogar do Supabase:', err);
+      } catch {
+        // ignore signOut network errors
       }
     }
-    setToken(null);
-    setUser(null);
-    localStorage.removeItem('ead_token');
-    localStorage.removeItem('sb_auth_token');
-    localStorage.removeItem('ead_user');
+    setIsPasswordRecovery(false);
+    clearSessionState();
   };
 
   const refreshUser = async () => {
     if (token) {
       await syncCurrentUser(token);
+    } else if (isSupabaseConfigured) {
+      const { data } = await supabase.auth.getSession();
+      if (data?.session?.access_token) {
+        await syncCurrentUser(data.session.access_token);
+      }
     }
   };
 
@@ -364,9 +482,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         token,
         loading,
+        isPasswordRecovery,
         login,
         registerFree,
+        resendConfirmationEmail,
         resetPassword,
+        updatePassword,
+        clearPasswordRecovery,
         logout,
         refreshUser,
       }}

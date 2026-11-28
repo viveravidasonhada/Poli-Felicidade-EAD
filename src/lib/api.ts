@@ -1,9 +1,30 @@
+import { supabase, isSupabaseConfigured } from './supabase';
+
+let activeAccessToken: string | null = null;
+
+export function setActiveAuthToken(token: string | null) {
+  activeAccessToken = token || null;
+}
+
 export function getStoredAuthToken(): string | null {
-  try {
-    return localStorage.getItem('ead_token') || localStorage.getItem('sb_auth_token') || null;
-  } catch {
-    return null;
+  return activeAccessToken;
+}
+
+async function resolveBearerToken(): Promise<string | null> {
+  if (activeAccessToken) return activeAccessToken;
+  if (isSupabaseConfigured) {
+    try {
+      const { data } = await supabase.auth.getSession();
+      const sessionToken = data?.session?.access_token || null;
+      if (sessionToken) {
+        activeAccessToken = sessionToken;
+        return sessionToken;
+      }
+    } catch {
+      // ignore session lookup failure
+    }
   }
+  return null;
 }
 
 export class ApiError extends Error {
@@ -19,11 +40,13 @@ export class ApiError extends Error {
 }
 
 export async function apiFetch<T = any>(url: string, options: RequestInit = {}): Promise<T> {
-  const token = getStoredAuthToken();
   const headers = new Headers(options.headers || {});
 
-  if (token && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${token}`);
+  if (!headers.has('Authorization')) {
+    const token = await resolveBearerToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
   }
 
   if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {

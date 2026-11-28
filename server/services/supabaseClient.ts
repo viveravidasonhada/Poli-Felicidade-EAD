@@ -20,6 +20,12 @@ let healthStatus: SupabaseHealthStatus = {
 let pendingCheck: Promise<SupabaseHealthStatus> | null = null;
 let loggedUnreachableWarning = false;
 
+function readServerSupabaseEnv(): { url: string | undefined; key: string | undefined } {
+  const url = process.env.SUPABASE_URL?.trim();
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  return { url, key };
+}
+
 export function isSupabaseNetworkError(err: any): boolean {
   if (!err) return false;
   const text = [
@@ -48,14 +54,13 @@ export function markSupabaseUnreachable(reason?: string) {
   if (!loggedUnreachableWarning) {
     loggedUnreachableWarning = true;
     console.warn(
-      `[Supabase] Banco de dados indisponível (${healthStatus.host || 'SUPABASE_URL'}): ${healthStatus.reason}. Verifique se o projeto Supabase está ativo e se SUPABASE_URL está correta.`
+      `[Supabase] Banco de dados indisponível (${healthStatus.host || 'SUPABASE_URL'}): ${healthStatus.reason}.`
     );
   }
 }
 
 export function isSupabaseConfigured(): boolean {
-  const url = process.env.SUPABASE_URL?.trim();
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  const { url, key } = readServerSupabaseEnv();
   return Boolean(url && key);
 }
 
@@ -64,8 +69,7 @@ export function getSupabaseStatus(): SupabaseHealthStatus {
 }
 
 export async function checkSupabaseConnectivity(force = false): Promise<SupabaseHealthStatus> {
-  const url = process.env.SUPABASE_URL?.trim();
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  const { url, key } = readServerSupabaseEnv();
 
   if (!url || !key) {
     healthStatus = {
@@ -90,6 +94,9 @@ export async function checkSupabaseConnectivity(force = false): Promise<Supabase
     let hostname = '';
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error('Protocolo inválido');
+      }
       hostname = parsed.hostname;
     } catch {
       healthStatus = {
@@ -98,6 +105,19 @@ export async function checkSupabaseConnectivity(force = false): Promise<Supabase
         reason: 'SUPABASE_URL inválida',
         checkedAt: Date.now(),
       };
+      return healthStatus;
+    }
+
+    // Em ambiente serverless (Vercel), evita latência extra de DNS lookup no cold start quando a URL é válida;
+    // eventuais falhas de rede reais são tratadas pelo safeSupabaseFetch com TTL de recuperação.
+    if (process.env.VERCEL === '1') {
+      healthStatus = {
+        configured: true,
+        reachable: true,
+        host: hostname,
+        checkedAt: Date.now(),
+      };
+      loggedUnreachableWarning = false;
       return healthStatus;
     }
 
@@ -121,7 +141,7 @@ export async function checkSupabaseConnectivity(force = false): Promise<Supabase
       if (!loggedUnreachableWarning) {
         loggedUnreachableWarning = true;
         console.warn(
-          `[Supabase] Host ${hostname} não pôde ser resolvido (${dnsErr?.code || 'ENOTFOUND'}). O servidor continuará operando em modo resiliente até que o projeto Supabase esteja ativo.`
+          `[Supabase] Host ${hostname} não pôde ser resolvido (${dnsErr?.code || 'ENOTFOUND'}). O servidor continuará operando em modo resiliente.`
         );
       }
     }
@@ -141,7 +161,7 @@ const safeSupabaseFetch: typeof fetch = async (input, init) => {
     return await fetch(input, init);
   } catch (err: any) {
     const code = err?.cause?.code || err?.code || 'NETWORK_ERROR';
-    markSupabaseUnreachable(`${code}: ${err?.message || 'fetch failed'}`);
+    markSupabaseUnreachable(`${code}: falha de conexão de rede`);
     return new Response(
       JSON.stringify({
         code: 'SUPABASE_UNREACHABLE',
@@ -165,16 +185,32 @@ export async function initSupabaseClient(): Promise<SupabaseClient | null> {
 }
 
 export function getSupabase(): SupabaseClient | null {
-  const url = process.env.SUPABASE_URL?.trim();
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  const { url, key } = readServerSupabaseEnv();
 
   if (!url || !key) {
     return null;
   }
 
-  // Trigger background refresh if TTL expired while previously unreachable
   const now = Date.now();
-  if (healthStatus.checkedAt === 0 || now - healthStatus.checkedAt >= HEALTH_CHECK_TTL_MS) {
+
+  // Serverless cold-start safe: se getSupabase() for chamado antes de initSupabaseClient(),
+  // valida a URL de forma síncrona e cria o cliente sob demanda.
+  if (healthStatus.checkedAt === 0) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return null;
+      }
+      healthStatus = {
+        configured: true,
+        reachable: true,
+        host: parsed.hostname,
+        checkedAt: now,
+      };
+    } catch {
+      return null;
+    }
+  } else if (now - healthStatus.checkedAt >= HEALTH_CHECK_TTL_MS) {
     void checkSupabaseConnectivity(false);
   }
 
