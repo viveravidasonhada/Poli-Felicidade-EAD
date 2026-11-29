@@ -1948,7 +1948,7 @@ export function createAdminRouter(getSupabase: () => any, _SEED_EXPERIENCES_LEGA
         await revokeGrantsForOrder(
           null,
           orderId,
-          req.user || { id: 1, name: 'Admin', email: 'admin@polifelicidade.com.br' },
+          req.user || { id: 1, name: 'Admin', email: 'viveravidasonhada@gmail.com' },
           `Alteração de status do pedido #${orderId} para ${status}`
         );
       }
@@ -2091,7 +2091,7 @@ export function createAdminRouter(getSupabase: () => any, _SEED_EXPERIENCES_LEGA
         const { revokedCount } = await revokeGrantsForOrder(
           null,
           order.id,
-          req.user || { id: 1, name: 'Admin', email: 'admin@polifelicidade.com.br' },
+          req.user || { id: 1, name: 'Admin', email: 'viveravidasonhada@gmail.com' },
           'Estorno aprovado na Rede'
         );
 
@@ -2178,7 +2178,7 @@ export function createAdminRouter(getSupabase: () => any, _SEED_EXPERIENCES_LEGA
         experienceId: Number(experienceId),
         durationDays: durationDays ? Number(durationDays) : null,
         reason,
-        actor: req.user || { id: 1, name: 'Admin', email: 'admin@polifelicidade.com.br' }
+        actor: req.user || { id: 1, name: 'Admin', email: 'viveravidasonhada@gmail.com' }
       });
 
       res.json(grant);
@@ -2195,7 +2195,7 @@ export function createAdminRouter(getSupabase: () => any, _SEED_EXPERIENCES_LEGA
       const revoked = await revokeAccessGrant(
         getSupabase(),
         grantId,
-        req.user || { id: 1, name: 'Admin', email: 'admin@polifelicidade.com.br' },
+        req.user || { id: 1, name: 'Admin', email: 'viveravidasonhada@gmail.com' },
         reason
       );
       if (!revoked) return res.status(404).json({ error: 'Direito de acesso não encontrado' });

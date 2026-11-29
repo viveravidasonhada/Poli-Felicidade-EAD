@@ -17,7 +17,7 @@ export const IN_MEMORY_USERS: SafeUserRecord[] = [
   {
     id: 1,
     name: 'Poli Felicidade (Admin)',
-    email: 'admin@polifelicidade.com.br',
+    email: 'viveravidasonhada@gmail.com',
     role: 'admin',
     xp: 1250,
     level: 5,
