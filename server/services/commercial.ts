@@ -11,7 +11,7 @@
  * ==============================================================================
  */
 
-import {
+import type {
   Product,
   Offer,
   Order,
@@ -22,8 +22,8 @@ import {
   OfferStatus,
   CommercialPaymentMethod,
   InstallmentPolicy,
-} from '../../src/types/ecosystem';
-import { logAuditEvent } from './audit';
+} from '../../src/types/ecosystem.js';
+import { logAuditEvent } from './audit.js';
 
 // Shared in-memory stores for local mode (when Supabase is not configured)
 export const SEED_PRODUCTS: (Product & { experience_ids: number[]; status: 'draft' | 'active' | 'paused' | 'archived' })[] = [

@@ -1,6 +1,6 @@
 import express, { Request, Response, NextFunction } from 'express';
-import { createAdminRouter } from './routes/adminRoutes';
-import { createCommercialRouter } from './routes/commercialRoutes';
+import { createAdminRouter } from './routes/adminRoutes.js';
+import { createCommercialRouter } from './routes/commercialRoutes.js';
 import {
   IN_MEMORY_ORDERS,
   IN_MEMORY_ACCESS_GRANTS,
@@ -12,13 +12,13 @@ import {
   fetchCatalogProducts,
   fetchOffersForExperience,
   isOfferCurrentlyValid,
-} from './services/commercial';
-import { IN_MEMORY_USERS, toSafeUser } from './services/authService';
-import { SEED_CONTENTS } from './services/contents';
-import { SEED_EXPERIENCES } from './services/seedExperiences';
-import { pedagogicalStore } from './services/pedagogicalStore';
-import { getSupabase as defaultGetSupabase, initSupabaseClient } from './services/supabaseClient';
-import { resolveSupabaseAuthUser, UserRole } from './services/userSync';
+} from './services/commercial.js';
+import { IN_MEMORY_USERS, toSafeUser } from './services/authService.js';
+import { SEED_CONTENTS } from './services/contents.js';
+import { SEED_EXPERIENCES } from './services/seedExperiences.js';
+import { pedagogicalStore } from './services/pedagogicalStore.js';
+import { getSupabase as defaultGetSupabase, initSupabaseClient } from './services/supabaseClient.js';
+import { resolveSupabaseAuthUser, type UserRole } from './services/userSync.js';
 
 export interface AuthenticatedUser {
   id: number;

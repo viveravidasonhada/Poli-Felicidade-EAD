@@ -1,6 +1,6 @@
-import { ContentType } from '../../src/types/ecosystem';
-import { isSupabaseNetworkError, markSupabaseUnreachable, isSupabaseConfigured } from './supabaseClient';
-import { SEED_PRODUCTS, SEED_OFFERS, computeOfferEffectivePrice, isOfferCurrentlyValid } from './commercial';
+import type { ContentType } from '../../src/types/ecosystem.js';
+import { isSupabaseNetworkError, markSupabaseUnreachable, isSupabaseConfigured } from './supabaseClient.js';
+import { SEED_PRODUCTS, SEED_OFFERS, computeOfferEffectivePrice, isOfferCurrentlyValid } from './commercial.js';
 
 export class DatabaseUnavailableError extends Error {
   public readonly statusCode = 503;

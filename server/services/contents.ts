@@ -7,7 +7,7 @@
  * ==============================================================================
  */
 
-import { Content, ContentType } from '../../src/types/ecosystem';
+import type { Content, ContentType } from '../../src/types/ecosystem.js';
 
 export const SEED_CONTENTS: Content[] = [
   {

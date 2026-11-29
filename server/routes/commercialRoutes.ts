@@ -15,7 +15,7 @@
  */
 
 import { Router, Request, Response } from 'express';
-import { redeService } from '../services/payment/rede';
+import { redeService } from '../services/payment/rede.js';
 import {
   IN_MEMORY_ORDERS,
   validateCouponWithDb,
@@ -25,9 +25,9 @@ import {
   fetchOfferById,
   fetchOffersForExperience,
   isOfferCurrentlyValid,
-} from '../services/commercial';
-import { logAuditEvent } from '../services/audit';
-import { pedagogicalStore } from '../services/pedagogicalStore';
+} from '../services/commercial.js';
+import { logAuditEvent } from '../services/audit.js';
+import { pedagogicalStore } from '../services/pedagogicalStore.js';
 
 export function createCommercialRouter(getSupabase: () => any, SEED_EXPERIENCES: any[], optionalAuth: any, requireAuth: any) {
   const router = Router();

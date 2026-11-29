@@ -17,7 +17,7 @@
  */
 
 import { Router, Request, Response } from 'express';
-import { redeService } from '../services/payment/rede';
+import { redeService } from '../services/payment/rede.js';
 import {
   SEED_PRODUCTS,
   SEED_OFFERS,
@@ -35,10 +35,10 @@ import {
   enrichExperiencesWithCommercialSummary,
   fetchExperienceCommercialDetails,
   createOfferForExperience,
-} from '../services/commercial';
-import { IN_MEMORY_USERS, toSafeUser } from '../services/authService';
-import { logAuditEvent, getInMemoryAuditLogs } from '../services/audit';
-import { pedagogicalStore } from '../services/pedagogicalStore';
+} from '../services/commercial.js';
+import { IN_MEMORY_USERS, toSafeUser } from '../services/authService.js';
+import { logAuditEvent, getInMemoryAuditLogs } from '../services/audit.js';
+import { pedagogicalStore } from '../services/pedagogicalStore.js';
 
 export function createAdminRouter(getSupabase: () => any, _SEED_EXPERIENCES_LEGACY: any[], requireAdmin: any, requireTeacherOrAdmin: any) {
   const router = Router();

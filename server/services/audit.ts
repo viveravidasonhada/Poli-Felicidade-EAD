@@ -11,7 +11,7 @@
  * ==============================================================================
  */
 
-import { AuditLog } from '../../src/types/ecosystem';
+import type { AuditLog } from '../../src/types/ecosystem.js';
 
 // Memória em runtime para fallback/desenvolvimento
 const IN_MEMORY_AUDIT_LOGS: AuditLog[] = [

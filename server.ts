@@ -3,7 +3,7 @@ dotenv.config();
 
 import express from 'express';
 import path from 'path';
-import app, { ensureServerInitialized } from './server/app';
+import app, { ensureServerInitialized } from './server/app.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 
