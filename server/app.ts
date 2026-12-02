@@ -223,16 +223,28 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
   /**
    * Restrição opcional de pré-lançamento controlada exclusivamente por variáveis
    * de servidor (HOMOLOGATION_ACCESS_RESTRICTED=true e opcionalmente HOMOLOGATION_ALLOWED_EMAILS).
-   * Nunca remove autenticação nem cria atalhos administrativos.
+   * No ambiente Preview da Vercel (VERCEL_ENV=preview), o catálogo e o fluxo de
+   * homologação ficam liberados por padrão para visitantes, alunas de teste e
+   * administradoras, a menos que HOMOLOGATION_RESTRICT_PREVIEW=true seja definido.
    */
-  const isHomologationRestricted = () =>
-    (process.env.HOMOLOGATION_ACCESS_RESTRICTED || '').trim().toLowerCase() === 'true';
+  const isVercelPreviewEnv = () =>
+    (process.env.VERCEL_ENV || '').trim().toLowerCase() === 'preview';
+
+  const isHomologationRestricted = () => {
+    const rawRestricted = (process.env.HOMOLOGATION_ACCESS_RESTRICTED || '').trim().toLowerCase() === 'true';
+    if (!rawRestricted) return false;
+    if (isVercelPreviewEnv()) {
+      return (process.env.HOMOLOGATION_RESTRICT_PREVIEW || '').trim().toLowerCase() === 'true';
+    }
+    return true;
+  };
 
   const getHomologationAllowedEmails = (): string[] =>
     (process.env.HOMOLOGATION_ALLOWED_EMAILS || '')
-      .split(',')
-      .map((item) => item.trim().toLowerCase())
-      .filter(Boolean);
+      .replace(/^[\s"'[\]]+|[\s"'[\]]+$/g, '')
+      .split(/[,;\r\n\s]+/)
+      .map((item) => item.replace(/^["']+|["']+$/g, '').trim().toLowerCase())
+      .filter((item) => item.includes('@'));
 
   const requireHomologationAccess = (req: Request, res: Response, next: NextFunction) => {
     if (!isHomologationRestricted()) return next();
@@ -268,6 +280,7 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
     const gatewaySummary = redeService.getConfigSummary();
     res.json({
       restricted: isHomologationRestricted(),
+      vercel_env: process.env.VERCEL_ENV || null,
       rede_environment: gatewaySummary.environment,
       is_sandbox: gatewaySummary.isSandbox,
     });
@@ -682,8 +695,9 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
       if (!exp) return res.status(404).json({ error: 'Experiência não encontrada' });
 
       const entitlement = await canUserAccessExperience(req.user?.id || null, expId, { allowAdminPreview: true });
+      const isPrivileged = Boolean(req.user && (req.user.role === 'admin' || req.user.role === 'teacher'));
 
-      if (exp.status !== 'published' && !entitlement.isAdminPreview) {
+      if (exp.status !== 'published' && !entitlement.isAdminPreview && !isPrivileged) {
         return res.status(404).json({ error: 'Experiência não publicada ou indisponível' });
       }
 
@@ -1256,8 +1270,9 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
       const exp = await pedagogicalStore.getExperienceById(expId);
       if (!exp) return res.status(404).json({ error: 'Não encontrado' });
 
+      const isPrivileged = Boolean(req.user && (req.user.role === 'admin' || req.user.role === 'teacher'));
       const entitlement = await canUserAccessExperience(req.user?.id || null, expId, { allowAdminPreview: true });
-      if (exp.status !== 'published' && !entitlement.isAdminPreview) {
+      if (exp.status !== 'published' && !entitlement.isAdminPreview && !isPrivileged) {
         return res.status(404).json({ error: 'Experiência indisponível' });
       }
 

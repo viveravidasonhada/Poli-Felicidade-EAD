@@ -19,22 +19,29 @@ export default function Marketplace() {
   const [notification, setNotification] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
 
   useEffect(() => {
+    if (authLoading) return;
     fetchExperiences();
-  }, []);
+  }, [authLoading, user?.id, user?.role]);
 
   const fetchExperiences = async () => {
     setLoading(true);
+    setErrorBanner(null);
     try {
       const data = await apiFetch<ExperienceCardData[]>('/api/experiences');
       if (Array.isArray(data)) {
         setExperiences(data);
         setFilteredExperiences(data);
+      } else {
+        setExperiences([]);
+        setFilteredExperiences([]);
       }
     } catch (err: any) {
+      setExperiences([]);
+      setFilteredExperiences([]);
       setErrorBanner(err?.message || 'Erro ao carregar catálogo de experiências.');
     } finally {
       setLoading(false);
@@ -324,11 +331,25 @@ export default function Marketplace() {
           </div>
 
           {/* Experience Grid */}
-          {loading ? (
+          {loading || authLoading ? (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8 pt-4">
               {[1, 2, 3, 4, 5, 6].map((i) => (
                 <div key={i} className="h-96 bg-white rounded-[36px] border border-slate-200 animate-pulse" />
               ))}
+            </div>
+          ) : errorBanner && experiences.length === 0 ? (
+            <div className="py-16 text-center bg-white rounded-[36px] border border-rose-200 p-10 space-y-4">
+              <div className="w-16 h-16 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
+                <AlertCircle size={28} />
+              </div>
+              <h3 className="text-xl font-bold text-slate-900 font-display">Não foi possível carregar o catálogo</h3>
+              <p className="text-slate-600 text-sm max-w-md mx-auto">{errorBanner}</p>
+              <button
+                onClick={fetchExperiences}
+                className="px-6 py-2.5 bg-brand-primary hover:bg-brand-primary/90 text-white font-bold text-xs rounded-xl transition-all"
+              >
+                Tentar Novamente
+              </button>
             </div>
           ) : filteredExperiences.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8 pt-4">

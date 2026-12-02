@@ -37,20 +37,34 @@ function LoginRouteGate({ onLogin }: { onLogin: () => void }) {
   return <Navigate to={user.role === 'admin' || user.role === 'teacher' ? '/manage' : '/'} replace />;
 }
 
+function PageLoader() {
+  return (
+    <div className="min-h-screen bg-[#FAF9F6] flex items-center justify-center">
+      <div className="w-8 h-8 rounded-full border-2 border-brand-primary border-t-transparent animate-spin" />
+    </div>
+  );
+}
+
 function AppRoutes() {
-  const { user, logout, refreshUser } = useAuth();
+  const { user, loading: authLoading, logout, refreshUser } = useAuth();
   const [homologationRestricted, setHomologationRestricted] = useState(false);
+  const [accessModeLoaded, setAccessModeLoaded] = useState(false);
 
   useEffect(() => {
     let active = true;
     apiFetch<{ restricted?: boolean }>('/api/platform/access-mode')
       .then((data) => {
-        if (active && data?.restricted === true) {
-          setHomologationRestricted(true);
+        if (active) {
+          setHomologationRestricted(data?.restricted === true);
         }
       })
       .catch(() => {
         // Mantém estado padrão sem relaxar proteção de backend
+      })
+      .finally(() => {
+        if (active) {
+          setAccessModeLoaded(true);
+        }
       });
     return () => {
       active = false;
@@ -66,6 +80,9 @@ function AppRoutes() {
   };
 
   const guardPublicRoute = (element: ReactNode) => {
+    if (authLoading || !accessModeLoaded) {
+      return <PageLoader />;
+    }
     if (homologationRestricted && !user) {
       return <Navigate to="/login" replace />;
     }
@@ -92,7 +109,9 @@ function AppRoutes() {
           <Route
             path="/"
             element={
-              !user ? (
+              authLoading || !accessModeLoaded ? (
+                <PageLoader />
+              ) : !user ? (
                 homologationRestricted ? <Navigate to="/login" replace /> : <Marketplace />
               ) : user.role === 'admin' || user.role === 'teacher' ? (
                 <Navigate to="/manage" replace />
@@ -106,7 +125,9 @@ function AppRoutes() {
           <Route
             path="/aluna-preview"
             element={
-              user ? (
+              authLoading ? (
+                <PageLoader />
+              ) : user ? (
                 <Dashboard user={user} isPreviewMode={user.role === 'admin' || user.role === 'teacher'} />
               ) : (
                 <Navigate to="/login" replace />
@@ -121,7 +142,9 @@ function AppRoutes() {
           <Route
             path="/manage"
             element={
-              user && (user.role === 'admin' || user.role === 'teacher') ? (
+              authLoading ? (
+                <PageLoader />
+              ) : user && (user.role === 'admin' || user.role === 'teacher') ? (
                 <Management user={user} />
               ) : (
                 <Navigate to="/" replace />

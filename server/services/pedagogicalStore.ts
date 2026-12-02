@@ -234,6 +234,21 @@ class PedagogicalStore {
     throw new Error(`${context}: ${error?.message || 'Erro de banco de dados'}`);
   }
 
+  private isMissingExperiencesTableError(error: any): boolean {
+    if (!error) return false;
+    const code = String(error.code || '').toUpperCase();
+    const text = [error.message, error.details, error.hint].filter(Boolean).join(' ');
+    return (
+      code === '42P01' ||
+      code === 'PGRST205' ||
+      /does not exist|relation .*experiences|could not find the table/i.test(text)
+    );
+  }
+
+  public resetSchemaCacheForTests() {
+    this.hasExperiencesTable = null;
+  }
+
   public async initialize(getSupabaseFn: () => any, seedExperiences?: any[], seedContents?: any[]) {
     this.getSupabaseFn = getSupabaseFn;
     if (Array.isArray(seedExperiences)) this.seedExperiences = seedExperiences;
@@ -247,12 +262,17 @@ class PedagogicalStore {
         if (expErr && (expErr.code === 'SUPABASE_UNREACHABLE' || isSupabaseNetworkError(expErr))) {
           markSupabaseUnreachable(expErr.details || expErr.message);
           this.hasExperiencesTable = null;
-        } else if (expErr || data === null) {
+        } else if (expErr && this.isMissingExperiencesTableError(expErr)) {
           this.hasExperiencesTable = false;
           console.log('[PedagogicalStore] Schema detectado: PostgreSQL utilizando tabela "courses" (e módulos/aulas).');
-        } else {
+        } else if (expErr) {
+          console.warn('[PedagogicalStore] Erro transitório ao verificar tabela "experiences":', expErr.message || expErr);
+          this.hasExperiencesTable = null;
+        } else if (data !== null) {
           this.hasExperiencesTable = true;
           console.log('[PedagogicalStore] Schema detectado: PostgreSQL utilizando tabela "experiences".');
+        } else {
+          this.hasExperiencesTable = null;
         }
         this.isInitialized = true;
         return;
@@ -277,16 +297,26 @@ class PedagogicalStore {
         markSupabaseUnreachable(error.details || error.message);
         throw new DatabaseUnavailableError();
       }
-      this.hasExperiencesTable = !error && data !== null;
-      return this.hasExperiencesTable;
+      if (error && this.isMissingExperiencesTableError(error)) {
+        this.hasExperiencesTable = false;
+        return false;
+      }
+      if (error) {
+        this.handleSupabaseError('Erro ao verificar tabela experiences no Supabase', error);
+      }
+      if (data !== null) {
+        this.hasExperiencesTable = true;
+        return true;
+      }
+      this.hasExperiencesTable = false;
+      return false;
     } catch (err: any) {
       if (err instanceof DatabaseUnavailableError) throw err;
       if (isSupabaseNetworkError(err)) {
         markSupabaseUnreachable(err?.message);
         throw new DatabaseUnavailableError();
       }
-      this.hasExperiencesTable = false;
-      return false;
+      throw err;
     }
   }
 
@@ -411,8 +441,19 @@ class PedagogicalStore {
       }
 
       const expRows = exps || [];
-      const { data: allModules } = await sb.from('modules').select('*').order('order_index', { ascending: true });
-      const { data: allLinks } = await sb.from('module_contents').select('*');
+      let allModules: any[] = [];
+      let allLinks: any[] = [];
+      try {
+        const [{ data: mods }, { data: links }] = await Promise.all([
+          sb.from('modules').select('*').order('order_index', { ascending: true }),
+          sb.from('module_contents').select('*'),
+        ]);
+        allModules = mods || [];
+        allLinks = links || [];
+      } catch {
+        allModules = [];
+        allLinks = [];
+      }
       const offerPrices = await this.getOfferPriceMap(sb, expRows.map((e: any) => Number(e.id)));
 
       return expRows.map((exp: any) => {

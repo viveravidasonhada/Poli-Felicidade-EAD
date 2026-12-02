@@ -8,7 +8,8 @@ import {
   buildOrderReference,
   isLiveProductionFinancialApproval,
 } from '../server/services/payment/rede.js';
-import { createApp } from '../server/app.js';
+import { createApp, resetServerInitializationForTests } from '../server/app.js';
+import { pedagogicalStore } from '../server/services/pedagogicalStore.js';
 import {
   RECONCILIATION_ACTIONS,
   handlePostApprovalConfirmationFailure,
@@ -4059,6 +4060,332 @@ describe('Fase 1.6 — Ciclo completo de cartão no Sandbox da Rede (aprovação
     );
   });
 });
+
+function createCatalogMockSupabase(options?: { failFirstExperiencesCheck?: boolean }) {
+  let failOnce = Boolean(options?.failFirstExperiencesCheck);
+  const users = [
+    { id: 1, name: 'Poli Admin', email: 'admin@exemplo.com', role: 'admin' },
+    { id: 2, name: 'Aluna Teste', email: 'aluna.teste@exemplo.com', role: 'student' },
+    { id: 3, name: 'Outra Aluna', email: 'outra@exemplo.com', role: 'student' },
+  ];
+  const profiles = [
+    { id: 1, user_id: 1, name: 'Poli Admin', metadata: { supabase_auth_id: 'auth-admin-1' } },
+    { id: 2, user_id: 2, name: 'Aluna Teste', metadata: { supabase_auth_id: 'auth-student-1' } },
+    { id: 3, user_id: 3, name: 'Outra Aluna', metadata: { supabase_auth_id: 'auth-student-2' } },
+  ];
+  const experiences = [
+    {
+      id: 11,
+      slug: 'jornada-despertar',
+      title: 'Jornada Despertar Interior',
+      description: 'Experiência completa de autoconhecimento',
+      type: 'journey',
+      thumbnail_url: '/poli_writing.png',
+      access_mode: 'paid',
+      access_level: 'paid',
+      status: 'published',
+      instructor_name: 'Poli Felicidade',
+      duration: '8 Semanas',
+    },
+    {
+      id: 12,
+      slug: 'meditacoes-abertas',
+      title: 'Santuário de Meditações',
+      description: 'Acervo gratuito de meditações guiadas',
+      type: 'library',
+      thumbnail_url: '/poli_laptop.png',
+      access_mode: 'free',
+      access_level: 'free_registered',
+      status: 'published',
+      instructor_name: 'Poli Felicidade',
+      duration: 'Acesso Contínuo',
+    },
+    {
+      id: 13,
+      slug: 'imersao-rascunho',
+      title: 'Imersão Em Construção',
+      description: 'Rascunho exclusivo da gestão',
+      type: 'immersion',
+      thumbnail_url: '/poli_writing.png',
+      access_mode: 'free',
+      access_level: 'free_registered',
+      status: 'draft',
+      instructor_name: 'Poli Felicidade',
+      duration: '2 Dias',
+    },
+  ];
+  const products = [
+    { id: 100, slug: 'prod-jornada', title: 'Jornada Despertar', status: 'active', is_active: true, price: 497 },
+  ];
+  const productExperiences = [{ id: 1, product_id: 100, experience_id: 11 }];
+  const offers = [
+    {
+      id: 200,
+      product_id: 100,
+      slug: 'oferta-jornada',
+      title: 'Oferta Especial',
+      price: 497,
+      promotional_price: 297,
+      is_default: true,
+      status: 'active',
+      is_indefinite: true,
+      max_installments: 6,
+      installment_policy: 'no_interest',
+    },
+  ];
+  const tables: Record<string, any[]> = {
+    users,
+    profiles,
+    experiences,
+    products,
+    product_experiences: productExperiences,
+    offers,
+    modules: [],
+    module_contents: [],
+    contents: [],
+    access_grants: [],
+    enrollments: [],
+  };
+
+  const makeChain = (table: string) => {
+    const filters: Array<(row: any) => boolean> = [];
+    let limitN: number | null = null;
+    let selectedCols = '*';
+
+    const exec = async () => {
+      if (table === 'experiences' && failOnce && selectedCols === 'id' && limitN === 1) {
+        failOnce = false;
+        return { data: null, error: { code: '500', message: 'Temporary PostgREST timeout' } };
+      }
+      const rows = (tables[table] || []).filter((r) => filters.every((fn) => fn(r)));
+      const sliced = limitN !== null ? rows.slice(0, limitN) : rows;
+      return { data: sliced, error: null };
+    };
+
+    const chain: any = {
+      select(cols = '*') {
+        selectedCols = cols;
+        return chain;
+      },
+      eq(col: string, val: any) {
+        if (col === 'metadata->>supabase_auth_id') {
+          filters.push((r) => String(r.metadata?.supabase_auth_id || '') === String(val));
+        } else {
+          filters.push((r) => String(r[col]) === String(val));
+        }
+        return chain;
+      },
+      ilike(col: string, pattern: string) {
+        const clean = String(pattern).replace(/%/g, '').replace(/\\/g, '').toLowerCase();
+        filters.push((r) => String(r[col] || '').toLowerCase().includes(clean));
+        return chain;
+      },
+      in(col: string, vals: any[]) {
+        const set = new Set(vals.map(String));
+        filters.push((r) => set.has(String(r[col])));
+        return chain;
+      },
+      order() {
+        return chain;
+      },
+      limit(n: number) {
+        limitN = n;
+        return chain;
+      },
+      async maybeSingle() {
+        const res = await exec();
+        return { data: res.data?.[0] || null, error: res.error };
+      },
+      async single() {
+        const res = await exec();
+        if (!res.data?.[0]) {
+          return { data: null, error: { code: 'PGRST116', message: 'Row not found' } };
+        }
+        return { data: res.data[0], error: null };
+      },
+      then(resolve: any, reject?: any) {
+        return exec().then(resolve, reject);
+      },
+    };
+    return chain;
+  };
+
+  return {
+    auth: {
+      async getUser(token: string) {
+        if (token === 'token-admin') {
+          return {
+            data: { user: { id: 'auth-admin-1', email: 'admin@exemplo.com', email_confirmed_at: '2026-01-01T00:00:00Z' } },
+            error: null,
+          };
+        }
+        if (token === 'token-student') {
+          return {
+            data: { user: { id: 'auth-student-1', email: 'Aluna.Teste@Exemplo.com', email_confirmed_at: '2026-01-01T00:00:00Z' } },
+            error: null,
+          };
+        }
+        if (token === 'token-other-student') {
+          return {
+            data: { user: { id: 'auth-student-2', email: 'outra@exemplo.com', email_confirmed_at: '2026-01-01T00:00:00Z' } },
+            error: null,
+          };
+        }
+        return { data: { user: null }, error: { message: 'Invalid JWT' } };
+      },
+    },
+    from(table: string) {
+      return makeChain(table);
+    },
+  };
+}
+
+describe('Preview Homologation & Catálogo de Experiências', () => {
+  it('43. No Preview da Vercel, catálogo não bloqueia visitantes nem contas de teste mesmo com HOMOLOGATION_ACCESS_RESTRICTED=true; em produção aplica allowlist higienizada', async () => {
+    const prevRestricted = process.env.HOMOLOGATION_ACCESS_RESTRICTED;
+    const prevAllowed = process.env.HOMOLOGATION_ALLOWED_EMAILS;
+    const prevVercelEnv = process.env.VERCEL_ENV;
+    const prevRestrictPreview = process.env.HOMOLOGATION_RESTRICT_PREVIEW;
+
+    pedagogicalStore.resetSchemaCacheForTests();
+    resetServerInitializationForTests();
+
+    try {
+      const mockSb = createCatalogMockSupabase();
+      await pedagogicalStore.initialize(() => mockSb, [], []);
+      const app = createApp({ getSupabaseFn: () => mockSb, skipAutoInit: true });
+      const srv = http.createServer(app);
+      await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const base = `http://127.0.0.1:${port}`;
+
+      try {
+        // 1) Em VERCEL_ENV=preview, mesmo com HOMOLOGATION_ACCESS_RESTRICTED=true e allowlist restrita,
+        //    visitante, aluna qualquer e administradora acessam o catálogo sem 401/403.
+        process.env.VERCEL_ENV = 'preview';
+        process.env.HOMOLOGATION_ACCESS_RESTRICTED = 'true';
+        process.env.HOMOLOGATION_ALLOWED_EMAILS = '"aluna.teste@exemplo.com"';
+        delete process.env.HOMOLOGATION_RESTRICT_PREVIEW;
+
+        const previewModeRes = await fetch(`${base}/api/platform/access-mode`);
+        const previewMode = await previewModeRes.json();
+        assert.equal(previewModeRes.status, 200);
+        assert.equal(previewMode.restricted, false);
+        assert.equal(previewMode.vercel_env, 'preview');
+
+        const visitorPreviewRes = await fetch(`${base}/api/experiences`);
+        const visitorPreviewBody = await visitorPreviewRes.json();
+        assert.equal(visitorPreviewRes.status, 200);
+        assert.equal(visitorPreviewBody.length, 2);
+
+        const otherStudentPreviewRes = await fetch(`${base}/api/experiences`, {
+          headers: { Authorization: 'Bearer token-other-student' },
+        });
+        assert.equal(otherStudentPreviewRes.status, 200);
+
+        // 2) Em VERCEL_ENV=production com HOMOLOGATION_ACCESS_RESTRICTED=true, allowlist com aspas/ponto-e-vírgula
+        //    bloqueia visitante (401) e aluna fora da lista (403), mas libera aluna listada e admin (200).
+        process.env.VERCEL_ENV = 'production';
+        process.env.HOMOLOGATION_ALLOWED_EMAILS = '"aluna.teste@exemplo.com"; outro@teste.com';
+
+        const prodModeRes = await fetch(`${base}/api/platform/access-mode`);
+        const prodMode = await prodModeRes.json();
+        assert.equal(prodMode.restricted, true);
+
+        const prodVisitorRes = await fetch(`${base}/api/experiences`);
+        assert.equal(prodVisitorRes.status, 401);
+
+        const prodUnlistedRes = await fetch(`${base}/api/experiences`, {
+          headers: { Authorization: 'Bearer token-other-student' },
+        });
+        assert.equal(prodUnlistedRes.status, 403);
+
+        const prodListedRes = await fetch(`${base}/api/experiences`, {
+          headers: { Authorization: 'Bearer token-student' },
+        });
+        assert.equal(prodListedRes.status, 200);
+
+        const prodAdminRes = await fetch(`${base}/api/experiences`, {
+          headers: { Authorization: 'Bearer token-admin' },
+        });
+        assert.equal(prodAdminRes.status, 200);
+      } finally {
+        await new Promise<void>((r) => srv.close(() => r()));
+      }
+    } finally {
+      if (prevRestricted === undefined) delete process.env.HOMOLOGATION_ACCESS_RESTRICTED;
+      else process.env.HOMOLOGATION_ACCESS_RESTRICTED = prevRestricted;
+      if (prevAllowed === undefined) delete process.env.HOMOLOGATION_ALLOWED_EMAILS;
+      else process.env.HOMOLOGATION_ALLOWED_EMAILS = prevAllowed;
+      if (prevVercelEnv === undefined) delete process.env.VERCEL_ENV;
+      else process.env.VERCEL_ENV = prevVercelEnv;
+      if (prevRestrictPreview === undefined) delete process.env.HOMOLOGATION_RESTRICT_PREVIEW;
+      else process.env.HOMOLOGATION_RESTRICT_PREVIEW = prevRestrictPreview;
+      pedagogicalStore.resetSchemaCacheForTests();
+      resetServerInitializationForTests();
+    }
+  });
+
+  it('44. Catálogo retorna experiências reais para visitante, aluna autenticada e administradora, recuperando de erro transitório na checagem de schema', async () => {
+    pedagogicalStore.resetSchemaCacheForTests();
+    resetServerInitializationForTests();
+
+    const mockSb = createCatalogMockSupabase({ failFirstExperiencesCheck: true });
+    // Simula initialize() com erro transitório na primeira consulta de schema:
+    // não deve travar hasExperiencesTable=false para a tabela legacy "courses".
+    await pedagogicalStore.initialize(() => mockSb, [], []);
+
+    const app = createApp({ getSupabaseFn: () => mockSb, skipAutoInit: true });
+    const srv = http.createServer(app);
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const addr = srv.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1) Visitante vê as 2 experiências publicadas com título, capa, categoria e preço da oferta
+      const visitorRes = await fetch(`${base}/api/experiences`);
+      const visitorList = await visitorRes.json();
+      assert.equal(visitorRes.status, 200);
+      assert.equal(visitorList.length, 2);
+      assert.equal(visitorList[0].title, 'Jornada Despertar Interior');
+      assert.equal(visitorList[0].thumbnail_url, '/poli_writing.png');
+      assert.equal(visitorList[0].type, 'journey');
+      assert.equal(visitorList[0].price, 297);
+      assert.equal(visitorList[0].compare_at_price, 497);
+      assert.equal(visitorList[1].title, 'Santuário de Meditações');
+      assert.equal(visitorList[1].price, 0);
+
+      // 2) Aluna autenticada vê as 2 experiências publicadas (não vê rascunho)
+      const studentRes = await fetch(`${base}/api/experiences`, {
+        headers: { Authorization: 'Bearer token-student' },
+      });
+      const studentList = await studentRes.json();
+      assert.equal(studentRes.status, 200);
+      assert.equal(studentList.length, 2);
+
+      // 3) Administradora vê todas as 3 experiências (incluindo rascunho) e consegue abrir detalhes do rascunho gratuito
+      const adminRes = await fetch(`${base}/api/experiences`, {
+        headers: { Authorization: 'Bearer token-admin' },
+      });
+      const adminList = await adminRes.json();
+      assert.equal(adminRes.status, 200);
+      assert.equal(adminList.length, 3);
+      assert.ok(adminList.some((e: any) => e.id === 13 && e.status === 'draft'));
+
+      const adminDraftDetailRes = await fetch(`${base}/api/experiences/13`, {
+        headers: { Authorization: 'Bearer token-admin' },
+      });
+      assert.equal(adminDraftDetailRes.status, 200);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+      pedagogicalStore.resetSchemaCacheForTests();
+      resetServerInitializationForTests();
+    }
+  });
+});
+
 
 
 
