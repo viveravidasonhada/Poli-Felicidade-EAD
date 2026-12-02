@@ -17,7 +17,11 @@
  */
 
 import { Router, Request, Response } from 'express';
-import { redeService as defaultRedeService, type RedePaymentService } from '../services/payment/rede.js';
+import {
+  redeService as defaultRedeService,
+  buildOrderReference,
+  type RedePaymentService,
+} from '../services/payment/rede.js';
 import {
   defaultIdempotencyService,
   type PaymentIdempotencyService,
@@ -2025,6 +2029,169 @@ export function createAdminRouter(
     }
   });
 
+  router.get('/payments/rede/lookup', requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const rawTid = typeof req.query.tid === 'string' ? req.query.tid.trim() : '';
+      const rawReference = typeof req.query.reference === 'string' ? req.query.reference.trim() : '';
+      const rawOrderId = typeof req.query.orderId === 'string' ? req.query.orderId.trim() : '';
+
+      const normalizedReference = rawReference
+        ? buildOrderReference(rawReference)
+        : rawOrderId
+          ? buildOrderReference(rawOrderId)
+          : '';
+
+      if (!rawTid && !normalizedReference) {
+        return res.status(400).json({
+          error: 'Informe o TID ou a referência (ORD-{orderId}) para consultar a transação na Rede.',
+          code: 'LOOKUP_PARAMETER_REQUIRED',
+        });
+      }
+
+      const sanitizeGatewaySummary = (tx: any) =>
+        tx
+          ? {
+              success: Boolean(tx.success),
+              provider: tx.provider || 'rede',
+              environment: tx.environment,
+              isSandbox: tx.isSandbox ?? tx.environment !== 'production',
+              financialMode:
+                tx.financialMode || (tx.environment === 'production' ? 'live_production' : 'sandbox_test'),
+              transactionId: tx.transactionId || '',
+              reference: tx.reference || normalizedReference || undefined,
+              status: tx.status,
+              amount: Number(tx.amount || 0),
+              authorizationCode: tx.authorizationCode || undefined,
+              nsu: tx.nsu || undefined,
+              refundId: tx.refundId || undefined,
+              returnCode: tx.returnCode || undefined,
+              returnMessage: tx.returnMessage || undefined,
+              errorCode: tx.errorCode || undefined,
+              httpStatus: tx.httpStatus || undefined,
+            }
+          : null;
+
+      const [byTidResult, byReferenceResult] = await Promise.all([
+        rawTid ? redeService.getTransaction(rawTid) : Promise.resolve(null),
+        normalizedReference ? redeService.getTransactionByReference(normalizedReference) : Promise.resolve(null),
+      ]);
+
+      const sb = getSupabase();
+      let localRecord: any = null;
+      const inferredOrderIdMatch = normalizedReference.match(/^ORD-(\d+)$/i);
+      const inferredOrderId = inferredOrderIdMatch ? Number(inferredOrderIdMatch[1]) : null;
+
+      if (sb) {
+        let localPayment: any = null;
+        if (rawTid) {
+          const { data: pByTid } = await sb
+            .from('payments')
+            .select('*')
+            .eq('gateway_transaction_id', rawTid)
+            .order('id', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          localPayment = pByTid || null;
+        }
+        const targetOrderId = localPayment?.order_id ? Number(localPayment.order_id) : inferredOrderId;
+        if (targetOrderId) {
+          const [{ data: ord }, { data: pByOrder }, { data: grants }] = await Promise.all([
+            sb.from('orders').select('id, user_id, status, total_amount, installments_chosen, created_at').eq('id', targetOrderId).maybeSingle(),
+            localPayment
+              ? Promise.resolve({ data: localPayment })
+              : sb.from('payments').select('*').eq('order_id', targetOrderId).order('id', { ascending: false }).limit(1).maybeSingle(),
+            sb.from('access_grants').select('id, experience_id, status, origin_type, origin_id').eq('origin_type', 'purchase').eq('origin_id', targetOrderId),
+          ]);
+          const paymentRow = pByOrder || localPayment || null;
+          if (ord || paymentRow) {
+            localRecord = {
+              order_id: ord?.id || paymentRow?.order_id || targetOrderId,
+              order_status: ord?.status || null,
+              total_amount: ord ? Number(ord.total_amount) : paymentRow ? Number(paymentRow.amount) : null,
+              payment_id: paymentRow?.id || null,
+              payment_status: paymentRow?.status || null,
+              gateway_transaction_id: paymentRow?.gateway_transaction_id || null,
+              paid_at: paymentRow?.paid_at || null,
+              refunded_at: paymentRow?.refunded_at || null,
+              active_grants_count: (grants || []).filter((g: any) => g.status === 'active').length,
+              revoked_grants_count: (grants || []).filter((g: any) => g.status === 'revoked').length,
+              grants: (grants || []).map((g: any) => ({
+                id: g.id,
+                experience_id: g.experience_id,
+                status: g.status,
+              })),
+            };
+          }
+        }
+      } else {
+        const memOrder = IN_MEMORY_ORDERS.find(
+          o =>
+            (inferredOrderId && Number(o.id) === inferredOrderId) ||
+            (rawTid && o.payment?.gateway_transaction_id === rawTid)
+        );
+        if (memOrder) {
+          const grants = IN_MEMORY_ACCESS_GRANTS.filter(
+            g => g.origin_type === 'purchase' && Number(g.origin_id) === Number(memOrder.id)
+          );
+          localRecord = {
+            order_id: memOrder.id,
+            order_status: memOrder.status,
+            total_amount: Number(memOrder.total_amount),
+            payment_id: memOrder.payment?.id || null,
+            payment_status: memOrder.payment?.status || null,
+            gateway_transaction_id: memOrder.payment?.gateway_transaction_id || null,
+            paid_at: memOrder.payment?.paid_at || null,
+            refunded_at: (memOrder.payment as any)?.refunded_at || null,
+            active_grants_count: grants.filter(g => g.status === 'active').length,
+            revoked_grants_count: grants.filter(g => g.status === 'revoked').length,
+            grants: grants.map(g => ({ id: g.id, experience_id: g.experience_id, status: g.status })),
+          };
+        }
+      }
+
+      const cfgSummary = redeService.getConfigSummary();
+      await logAuditEvent(sb, {
+        actor: req.user,
+        action: 'GATEWAY_TRANSACTION_LOOKUP',
+        entityType: 'payment_gateway',
+        entityId: rawTid || normalizedReference,
+        details: {
+          tid: rawTid || null,
+          reference: normalizedReference || null,
+          environment: cfgSummary.environment,
+          tid_status: byTidResult?.status || null,
+          reference_found: byReferenceResult ? byReferenceResult.found : null,
+        },
+      });
+
+      res.json({
+        environment: cfgSummary.environment,
+        isSandbox: cfgSummary.isSandbox,
+        checkedAt: new Date().toISOString(),
+        query: {
+          tid: rawTid || null,
+          reference: normalizedReference || null,
+        },
+        byTid: sanitizeGatewaySummary(byTidResult),
+        byReference: byReferenceResult
+          ? {
+              found: byReferenceResult.found,
+              notFound: byReferenceResult.notFound,
+              reference: byReferenceResult.reference,
+              returnCode: byReferenceResult.returnCode,
+              returnMessage: byReferenceResult.returnMessage,
+              errorCode: byReferenceResult.errorCode,
+              httpStatus: byReferenceResult.httpStatus,
+              transaction: sanitizeGatewaySummary(byReferenceResult.transaction),
+            }
+          : null,
+        localRecord,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 500).json({ error: err?.message || 'Erro ao consultar transação na Rede.' });
+    }
+  });
+
   router.post('/payments/:id/refund', requireAdmin, async (req: Request, res: Response) => {
     try {
       const paymentId = Number(req.params.id);
@@ -2047,28 +2214,114 @@ export function createAdminRouter(
           return res.status(400).json({ error: `Apenas pagamentos concluídos podem ser estornados (status atual: ${payment.status}).` });
         }
 
-        const refundResult = await redeService.refundTransaction(
-          payment.gateway_transaction_id || `TID-${paymentId}`,
-          Number(payment.amount)
-        );
+        const tid = typeof payment.gateway_transaction_id === 'string' ? payment.gateway_transaction_id.trim() : '';
+        if (!tid) {
+          return res.status(400).json({
+            error: 'Este pagamento não possui TID real da Rede registrado para solicitar estorno.',
+            code: 'MISSING_TRANSACTION_ID',
+          });
+        }
+
+        // Consulta o estado real na Rede antes de enviar POST /refunds para evitar estorno duplicado
+        const preCheck = await redeService.getTransaction(tid);
+        let refundResult: any;
+        let alreadyReversedOnGateway = false;
+
+        if (preCheck.success && (preCheck.status === 'Refunded' || preCheck.status === 'Cancelled')) {
+          alreadyReversedOnGateway = true;
+          refundResult = {
+            success: true,
+            provider: 'rede',
+            environment: preCheck.environment,
+            isSandbox: preCheck.isSandbox,
+            financialMode: preCheck.financialMode,
+            transactionId: preCheck.transactionId || tid,
+            refundId: preCheck.refundId,
+            nsu: preCheck.nsu,
+            status: 'Refunded',
+            amount: Number(payment.amount),
+            returnCode: preCheck.returnCode || '359',
+            returnMessage: 'Transação já constava estornada/cancelada na Rede; estado local sincronizado.',
+          };
+        } else if (preCheck.success && preCheck.status === 'Denied') {
+          return res.status(400).json({
+            error: 'A transação consta como recusada na Rede e não é elegível para estorno.',
+            code: 'TRANSACTION_NOT_REFUNDABLE',
+          });
+        } else {
+          refundResult = await redeService.refundTransaction(tid, Number(payment.amount));
+        }
 
         if (!refundResult.success) {
-          return res.status(400).json({ error: refundResult.returnMessage || 'Falha ao estornar pagamento na Rede' });
+          await logAuditEvent(sb, {
+            actor: req.user,
+            action: 'PAYMENT_REFUND_FAILED',
+            entityType: 'payment',
+            entityId: paymentId,
+            details: {
+              order_id: payment.order_id,
+              amount: Number(payment.amount),
+              tid,
+              return_code: refundResult.returnCode || null,
+              return_message: refundResult.returnMessage || null,
+              error_code: refundResult.errorCode || 'REDE_REFUND_FAILED',
+            },
+          });
+          return res.status(400).json({
+            error: refundResult.returnMessage || 'Falha ao estornar pagamento na Rede',
+            code: refundResult.errorCode || 'REDE_REFUND_FAILED',
+            returnCode: refundResult.returnCode,
+            transactionId: tid,
+          });
         }
+
+        const sanitizedGatewayResponse = {
+          provider: refundResult.provider,
+          environment: refundResult.environment,
+          isSandbox: refundResult.isSandbox,
+          financialMode: refundResult.financialMode,
+          transactionId: refundResult.transactionId || tid,
+          refundId: refundResult.refundId || null,
+          nsu: refundResult.nsu || null,
+          status: refundResult.status,
+          returnCode: refundResult.returnCode || null,
+          returnMessage: refundResult.returnMessage || null,
+          alreadyReversedOnGateway,
+        };
 
         const { data: rpcResult, error: rpcErr } = await sb.rpc('refund_order_payment', {
           p_payload: {
             payment_id: paymentId,
             reason: 'Estorno aprovado na Rede',
-            gateway_response: refundResult,
+            gateway_response: sanitizedGatewayResponse,
           },
         });
 
         if (rpcErr) {
-          return res.status(400).json({ error: rpcErr.message || 'Erro ao concluir estorno no banco de dados' });
+          await logAuditEvent(sb, {
+            actor: req.user,
+            action: 'PAYMENT_REFUND_DB_SYNC_FAILED',
+            entityType: 'payment',
+            entityId: paymentId,
+            details: {
+              order_id: payment.order_id,
+              tid,
+              refund_id: refundResult.refundId || null,
+              return_code: refundResult.returnCode || null,
+              rpc_error: rpcErr.message || 'Erro ao concluir estorno no banco de dados',
+            },
+          });
+          return res.status(502).json({
+            error: rpcErr.message || 'Estorno aprovado na Rede, mas falhou ao atualizar banco/acessos.',
+            code: 'REFUND_DB_SYNC_FAILED',
+            refund: sanitizedGatewayResponse,
+          });
         }
 
         const revokedCount = Number(rpcResult?.revoked_grants_count || 0);
+        const affectedExperienceIds = Array.isArray(rpcResult?.affected_experience_ids)
+          ? rpcResult.affected_experience_ids
+          : [];
 
         await logAuditEvent(sb, {
           actor: req.user,
@@ -2078,33 +2331,70 @@ export function createAdminRouter(
           details: {
             order_id: payment.order_id,
             amount: Number(payment.amount),
-            tid: payment.gateway_transaction_id,
+            tid,
+            refund_id: refundResult.refundId || null,
+            return_code: refundResult.returnCode || null,
+            already_reversed_on_gateway: alreadyReversedOnGateway,
             grants_revoked: revokedCount,
-          }
+            affected_experience_ids: affectedExperienceIds,
+          },
         });
 
         return res.json({
           success: true,
-          message: 'Estorno processado com sucesso na Rede!',
-          refund: refundResult,
+          message: alreadyReversedOnGateway
+            ? 'Transação já estava estornada na Rede; pedido e acessos sincronizados!'
+            : 'Estorno processado com sucesso na Rede!',
+          refund: sanitizedGatewayResponse,
           grants_revoked: revokedCount,
+          affected_experience_ids: affectedExperienceIds,
         });
       }
 
       const order = IN_MEMORY_ORDERS.find(o => o.payment && o.payment.id === paymentId);
       if (!order || !order.payment) return res.status(404).json({ error: 'Pagamento não encontrado' });
 
-      const refundResult = await redeService.refundTransaction(
-        order.payment.gateway_transaction_id || `TID-${paymentId}`,
-        order.payment.amount
-      );
+      if (order.payment.status === 'refunded') {
+        return res.status(400).json({ error: 'Este pagamento já foi estornado anteriormente.' });
+      }
+      if (order.payment.status !== 'completed') {
+        return res.status(400).json({ error: `Apenas pagamentos concluídos podem ser estornados (status atual: ${order.payment.status}).` });
+      }
+
+      const tid = typeof order.payment.gateway_transaction_id === 'string'
+        ? order.payment.gateway_transaction_id.trim()
+        : '';
+      if (!tid) {
+        return res.status(400).json({
+          error: 'Este pagamento não possui TID real da Rede registrado para solicitar estorno.',
+          code: 'MISSING_TRANSACTION_ID',
+        });
+      }
+
+      const preCheck = await redeService.getTransaction(tid);
+      const refundResult: any =
+        preCheck.success && (preCheck.status === 'Refunded' || preCheck.status === 'Cancelled')
+          ? {
+              success: true,
+              provider: 'rede',
+              environment: preCheck.environment,
+              isSandbox: preCheck.isSandbox,
+              financialMode: preCheck.financialMode,
+              transactionId: preCheck.transactionId || tid,
+              refundId: preCheck.refundId,
+              status: 'Refunded',
+              returnCode: preCheck.returnCode || '359',
+              returnMessage: 'Transação já constava estornada/cancelada na Rede; estado local sincronizado.',
+            }
+          : await redeService.refundTransaction(tid, order.payment.amount);
 
       if (refundResult.success) {
         order.payment.status = 'refunded';
+        (order.payment as any).refunded_at = new Date().toISOString();
         order.status = 'refunded';
         order.updated_at = new Date().toISOString();
 
-        const { revokedCount } = await revokeGrantsForOrder(
+        const { revokedCount, affectedExperiences } = await revokeGrantsForOrder(
           null,
           order.id,
           req.user || { id: 1, name: 'Admin', email: 'viveravidasonhada@gmail.com' },
@@ -2119,15 +2409,29 @@ export function createAdminRouter(
           details: {
             order_id: order.id,
             amount: order.payment.amount,
-            tid: order.payment.gateway_transaction_id,
-            grants_revoked: revokedCount
-          }
+            tid,
+            refund_id: refundResult.refundId || null,
+            return_code: refundResult.returnCode || null,
+            grants_revoked: revokedCount,
+            affected_experience_ids: affectedExperiences,
+          },
         });
 
-        return res.json({ success: true, message: 'Estorno processado com sucesso na Rede!', refund: refundResult });
+        return res.json({
+          success: true,
+          message: 'Estorno processado com sucesso na Rede!',
+          refund: refundResult,
+          grants_revoked: revokedCount,
+          affected_experience_ids: affectedExperiences,
+        });
       }
 
-      res.status(400).json({ error: refundResult.returnMessage || 'Falha ao estornar pagamento' });
+      res.status(400).json({
+        error: refundResult.returnMessage || 'Falha ao estornar pagamento',
+        code: refundResult.errorCode || 'REDE_REFUND_FAILED',
+        returnCode: refundResult.returnCode,
+        transactionId: tid,
+      });
     } catch (err: any) {
       res.status(err?.statusCode || 500).json({ error: err.message || 'Erro ao estornar pagamento' });
     }

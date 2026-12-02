@@ -113,6 +113,7 @@ export interface RedeTransactionResult {
   isSandbox?: boolean;
   financialMode?: RedeFinancialMode;
   transactionId: string;
+  reference?: string;
   authorizationCode?: string;
   nsu?: string;
   refundId?: string;
@@ -600,6 +601,7 @@ export class RedePaymentService {
           isSandbox,
           financialMode,
           transactionId: tid,
+          reference: typeof data.reference === 'string' ? data.reference : bodyPayload.reference,
           authorizationCode: authorizationCode ? String(authorizationCode) : undefined,
           nsu,
           status: 'Approved',
@@ -638,6 +640,7 @@ export class RedePaymentService {
         isSandbox,
         financialMode,
         transactionId: tid,
+        reference: typeof data.reference === 'string' ? data.reference : bodyPayload.reference,
         status: 'Denied',
         amount: payload.amount,
         returnCode: returnCode || brandReturnCode,
@@ -730,11 +733,14 @@ export class RedePaymentService {
       const data = await this.parseJsonSafely(response);
       const returnCode = data.returnCode !== undefined ? String(data.returnCode) : undefined;
       const ok = response.ok && (returnCode === '00' || response.status === 204);
+      const isSandbox = cfg.environment !== 'production';
 
       return {
         success: ok,
         provider: 'rede',
         environment: cfg.environment,
+        isSandbox,
+        financialMode: isSandbox ? 'sandbox_test' : 'live_production',
         transactionId: data.tid || tid,
         authorizationCode: data.authorizationCode || data.brand?.authorizationCode,
         nsu: data.nsu ? String(data.nsu) : undefined,
@@ -869,14 +875,20 @@ export class RedePaymentService {
       const returnCode = authBlock.returnCode !== undefined ? String(authBlock.returnCode) : data.returnCode !== undefined ? String(data.returnCode) : undefined;
       const rawAmount = authBlock.amount ?? data.amount ?? 0;
       const refundsList = Array.isArray(data.refunds) ? data.refunds : Array.isArray(authBlock.refunds) ? authBlock.refunds : undefined;
+      const firstRefundId = Array.isArray(refundsList) && refundsList[0]?.refundId ? String(refundsList[0].refundId) : undefined;
+      const isSandbox = cfg.environment !== 'production';
 
       return {
         success: response.ok && returnCode !== '78',
         provider: 'rede',
         environment: cfg.environment,
+        isSandbox,
+        financialMode: isSandbox ? 'sandbox_test' : 'live_production',
         transactionId: authBlock.tid || data.tid || tid,
+        reference: authBlock.reference || data.reference ? String(authBlock.reference || data.reference) : undefined,
         authorizationCode: authBlock.authorizationCode || data.authorizationCode || data.brand?.authorizationCode,
         nsu: authBlock.nsu || data.nsu ? String(authBlock.nsu || data.nsu) : undefined,
+        refundId: firstRefundId,
         status: response.ok && returnCode !== '78'
           ? normalizeRedeStatus(authBlock.status ?? data.status, returnCode, refundsList)
           : 'Error',
@@ -1014,15 +1026,21 @@ export class RedePaymentService {
       const tid = String(authBlock.tid || data.tid || '').trim();
       const rawAmount = authBlock.amount ?? data.amount ?? 0;
       const refundsList = Array.isArray(data.refunds) ? data.refunds : Array.isArray(authBlock.refunds) ? authBlock.refunds : undefined;
+      const firstRefundId = Array.isArray(refundsList) && refundsList[0]?.refundId ? String(refundsList[0].refundId) : undefined;
       const normalizedStatus = normalizeRedeStatus(authBlock.status ?? data.status, returnCode, refundsList);
+      const isSandbox = cfg.environment !== 'production';
 
       const transaction: RedeTransactionResult = {
         success: normalizedStatus === 'Approved',
         provider: 'rede',
         environment: cfg.environment,
+        isSandbox,
+        financialMode: isSandbox ? 'sandbox_test' : 'live_production',
         transactionId: tid,
+        reference: authBlock.reference || data.reference ? String(authBlock.reference || data.reference) : sanitizedRef,
         authorizationCode: authBlock.authorizationCode || data.authorizationCode || data.brand?.authorizationCode,
         nsu: authBlock.nsu || data.nsu ? String(authBlock.nsu || data.nsu) : undefined,
+        refundId: firstRefundId,
         status: normalizedStatus,
         amount: Number(rawAmount) ? Number(rawAmount) / 100 : 0,
         returnCode,
@@ -1124,11 +1142,14 @@ export class RedePaymentService {
       const isImmediateRefund = response.ok && (returnCode === '359' || returnCode === '00');
       const isQueuedRefund = response.ok && returnCode === '360';
       const refundSuccess = isImmediateRefund || isQueuedRefund;
+      const isSandbox = cfg.environment !== 'production';
 
       return {
         success: refundSuccess,
         provider: 'rede',
         environment: cfg.environment,
+        isSandbox,
+        financialMode: isSandbox ? 'sandbox_test' : 'live_production',
         transactionId: data.tid || tid,
         refundId: data.refundId ? String(data.refundId) : undefined,
         nsu: data.nsu ? String(data.nsu) : undefined,

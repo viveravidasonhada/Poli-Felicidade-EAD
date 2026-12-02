@@ -30,12 +30,14 @@ async function resolveBearerToken(): Promise<string | null> {
 export class ApiError extends Error {
   public readonly statusCode: number;
   public readonly code?: string;
+  public readonly details?: Record<string, any>;
 
-  constructor(message: string, statusCode: number, code?: string) {
+  constructor(message: string, statusCode: number, code?: string, details?: Record<string, any>) {
     super(message);
     this.name = 'ApiError';
     this.statusCode = statusCode;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -69,7 +71,11 @@ export async function apiFetch<T = any>(url: string, options: RequestInit = {}):
         ? data.error || data.message || `Erro na requisição (${response.status})`
         : `Erro na requisição (${response.status})`;
     const errCode = typeof data === 'object' && data !== null ? data.code : undefined;
-    throw new ApiError(errMsg, response.status, errCode);
+    const errDetails =
+      typeof data === 'object' && data !== null && typeof data.details === 'object' && data.details !== null
+        ? data.details
+        : undefined;
+    throw new ApiError(errMsg, response.status, errCode, errDetails);
   }
 
   return data as T;

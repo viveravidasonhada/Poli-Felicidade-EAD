@@ -24,6 +24,7 @@ import {
 } from '../server/services/payment/upstashRedis.js';
 import { createCommercialRouter, validateCreditCardInput } from '../server/routes/commercialRoutes.js';
 import { createAdminRouter } from '../server/routes/adminRoutes.js';
+import { checkUserEntitlement } from '../server/services/commercial.js';
 import {
   clearSensitiveCardFields,
   createSubmitGuard,
@@ -64,13 +65,17 @@ function createValidCard(overrides: Record<string, any> = {}) {
 
 interface MockSupabaseState {
   order: any | null;
+  ordersList?: any[];
   orderError?: { message: string } | null;
   completedPayments?: any[];
+  paymentRecords?: any[];
   paymentsQueryError?: { message: string } | null;
   confirmRpcError?: { message: string } | null;
   confirmRpcThrow?: Error | null;
   confirmRpcResult?: any;
   confirmRpcCalls: any[];
+  refundRpcError?: { message: string } | null;
+  refundRpcCalls: any[];
   paymentInserts: any[];
   auditInserts: any[];
   grantedAccesses: any[];
@@ -98,6 +103,7 @@ function createMockSupabase(initial: Partial<MockSupabaseState> = {}) {
       access_grants: [{ id: 901, experience_id: 1, user_id: 42, status: 'active' }],
     },
     confirmRpcCalls: [],
+    refundRpcCalls: [],
     paymentInserts: [],
     auditInserts: [],
     grantedAccesses: [],
@@ -110,10 +116,14 @@ function createMockSupabase(initial: Partial<MockSupabaseState> = {}) {
         return {
           select() {
             return {
-              eq() {
+              eq(col: string, val: any) {
                 return {
                   async maybeSingle() {
                     if (state.orderError) return { data: null, error: state.orderError };
+                    if (Array.isArray(state.ordersList)) {
+                      const found = state.ordersList.find(o => String(o[col]) === String(val)) || null;
+                      return { data: found, error: null };
+                    }
                     return { data: state.order, error: null };
                   },
                 };
@@ -124,8 +134,50 @@ function createMockSupabase(initial: Partial<MockSupabaseState> = {}) {
       }
 
       if (table === 'payments') {
+        const hasManagedRecords = Array.isArray(state.paymentRecords);
+        const buildManagedChain = () => {
+          const filters: Array<(row: any) => boolean> = [];
+          let limitCount: number | null = null;
+          let sortAsc = true;
+          const runQuery = () => {
+            if (state.paymentsQueryError) {
+              return { data: null, error: state.paymentsQueryError };
+            }
+            let rows = (state.paymentRecords || []).filter(row => filters.every(fn => fn(row)));
+            rows = [...rows].sort((a, b) => (sortAsc ? Number(a.id) - Number(b.id) : Number(b.id) - Number(a.id)));
+            if (limitCount !== null) rows = rows.slice(0, limitCount);
+            return { data: rows, error: null };
+          };
+          const chain: any = {
+            eq(col: string, val: any) {
+              filters.push(row => String(row[col]) === String(val));
+              return chain;
+            },
+            order(_col: string, opts?: { ascending?: boolean }) {
+              sortAsc = opts?.ascending !== false;
+              return chain;
+            },
+            limit(n: number) {
+              limitCount = n;
+              return chain;
+            },
+            async maybeSingle() {
+              const res = runQuery();
+              if (res.error) return { data: null, error: res.error };
+              return { data: (res.data || [])[0] || null, error: null };
+            },
+            then(resolve: any, reject?: any) {
+              return Promise.resolve(runQuery()).then(resolve, reject);
+            },
+          };
+          return chain;
+        };
+
         return {
           select() {
+            if (hasManagedRecords) {
+              return buildManagedChain();
+            }
             return {
               eq() {
                 return {
@@ -148,6 +200,27 @@ function createMockSupabase(initial: Partial<MockSupabaseState> = {}) {
             return { data: rows, error: null };
           },
         };
+      }
+
+      if (table === 'access_grants') {
+        const filters: Array<(row: any) => boolean> = [];
+        const chain: any = {
+          select() {
+            return chain;
+          },
+          eq(col: string, val: any) {
+            filters.push(row => String(row[col]) === String(val));
+            return chain;
+          },
+          order() {
+            return chain;
+          },
+          then(resolve: any, reject?: any) {
+            const matched = state.grantedAccesses.filter(row => filters.every(fn => fn(row)));
+            return Promise.resolve({ data: matched, error: null }).then(resolve, reject);
+          },
+        };
+        return chain;
       }
 
       if (table === 'experiences') {
@@ -236,13 +309,82 @@ function createMockSupabase(initial: Partial<MockSupabaseState> = {}) {
         if (state.confirmRpcError) {
           return { data: null, error: state.confirmRpcError };
         }
-        if (state.order) {
-          state.order.status = 'paid';
+        const payload = args?.p_payload || {};
+        const orderId = Number(payload.order_id || state.order?.id || 101);
+        const targetOrder = Array.isArray(state.ordersList)
+          ? state.ordersList.find(o => Number(o.id) === orderId)
+          : state.order;
+        if (targetOrder) {
+          targetOrder.status = 'paid';
+        }
+        if (Array.isArray(state.paymentRecords)) {
+          const paymentId = state.paymentRecords.reduce((m, p) => Math.max(m, Number(p.id || 0)), 0) + 1;
+          state.paymentRecords.push({
+            id: paymentId,
+            order_id: orderId,
+            payment_method: payload.payment_method || 'credit_card',
+            status: 'completed',
+            amount: Number(payload.amount || targetOrder?.total_amount || 497),
+            gateway_transaction_id: payload.gateway_transaction_id || null,
+            gateway_response: payload.gateway_response || null,
+            paid_at: new Date().toISOString(),
+            created_at: new Date().toISOString(),
+          });
         }
         if (Array.isArray(state.confirmRpcResult?.access_grants)) {
           state.grantedAccesses.push(...state.confirmRpcResult.access_grants);
         }
         return { data: state.confirmRpcResult, error: null };
+      }
+      if (fnName === 'refund_order_payment') {
+        state.refundRpcCalls.push(args);
+        if (state.refundRpcError) {
+          return { data: null, error: state.refundRpcError };
+        }
+        const payload = args?.p_payload || {};
+        const paymentId = Number(payload.payment_id);
+        const payment = (state.paymentRecords || []).find(p => Number(p.id) === paymentId);
+        if (!payment) {
+          return { data: null, error: { message: 'Pagamento não encontrado na RPC' } };
+        }
+        payment.status = 'refunded';
+        payment.refunded_at = new Date().toISOString();
+        payment.gateway_response = payload.gateway_response || payment.gateway_response;
+
+        const targetOrder = Array.isArray(state.ordersList)
+          ? state.ordersList.find(o => Number(o.id) === Number(payment.order_id))
+          : state.order;
+        if (targetOrder) {
+          targetOrder.status = 'refunded';
+        }
+
+        const affectedExperienceIds: number[] = [];
+        let revokedCount = 0;
+        for (const g of state.grantedAccesses) {
+          if (
+            g.origin_type === 'purchase' &&
+            Number(g.origin_id) === Number(payment.order_id) &&
+            g.status === 'active'
+          ) {
+            g.status = 'revoked';
+            g.revoked_at = new Date().toISOString();
+            revokedCount++;
+            if (!affectedExperienceIds.includes(Number(g.experience_id))) {
+              affectedExperienceIds.push(Number(g.experience_id));
+            }
+          }
+        }
+
+        return {
+          data: {
+            payment_id: paymentId,
+            order_id: payment.order_id,
+            status: 'refunded',
+            revoked_grants_count: revokedCount,
+            affected_experience_ids: affectedExperienceIds,
+          },
+          error: null,
+        };
       }
       return { data: null, error: null };
     },
@@ -3535,6 +3677,389 @@ describe('Fase 1.5 — Bloqueio definitivo do PIX simulado e diagnóstico real d
     }
   });
 });
+
+describe('Fase 1.6 — Ciclo completo de cartão no Sandbox da Rede (aprovação, recusa, consulta TID/ORD, estorno e acessos EAD)', () => {
+  it('41. Transação aprovada vs recusada no Sandbox e consulta real por TID e referência ORD-{orderId}', async () => {
+    const sharedRedis = new InMemoryRedisExecutor();
+    const transactionsByTid = new Map<string, any>();
+    const transactionsByRef = new Map<string, any>();
+    const redeRequestedUrls: string[] = [];
+
+    const redeService = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        redeRequestedUrls.push(`${method} ${url}`);
+
+        if (url.endsWith('/oauth2/token')) {
+          assert.ok(url.startsWith('https://rl7-sandbox-api.useredecloud.com.br'));
+          return jsonResponse({ access_token: 'tok-sbx-f16', expires_in: 1440 });
+        }
+
+        assert.ok(url.startsWith('https://sandbox-erede.useredecloud.com.br'));
+
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          const cardNumber = String(body.cardNumber || '');
+          // Cartão terminado em 0007 -> aprovado (00); cartão terminado em 0015 -> recusado (51 - Saldo insuficiente)
+          if (cardNumber.endsWith('0015')) {
+            const deniedTx = {
+              tid: '100124000000000002',
+              reference: body.reference,
+              status: 'Denied',
+              returnCode: '51',
+              returnMessage: 'Insufficient funds.',
+              amount: body.amount,
+            };
+            transactionsByTid.set(deniedTx.tid, deniedTx);
+            transactionsByRef.set(body.reference, deniedTx);
+            return jsonResponse(deniedTx, 422);
+          }
+
+          const approvedTx = {
+            tid: '100124000000000001',
+            reference: body.reference,
+            status: 'Approved',
+            returnCode: '00',
+            returnMessage: 'Success.',
+            authorizationCode: '842109',
+            nsu: '900112233',
+            amount: body.amount,
+          };
+          transactionsByTid.set(approvedTx.tid, approvedTx);
+          transactionsByRef.set(body.reference, approvedTx);
+          return jsonResponse(approvedTx, 200);
+        }
+
+        if (method === 'GET' && url.includes('/v2/transactions?reference=')) {
+          const ref = decodeURIComponent(url.split('reference=')[1] || '');
+          const tx = transactionsByRef.get(ref);
+          if (!tx) {
+            return jsonResponse({ returnCode: '78', returnMessage: 'Transaction not found.' }, 404);
+          }
+          return jsonResponse({ authorization: tx }, 200);
+        }
+
+        if (method === 'GET' && url.includes('/v2/transactions/')) {
+          const tid = decodeURIComponent(url.split('/v2/transactions/')[1] || '');
+          const tx = transactionsByTid.get(tid);
+          if (!tx) {
+            return jsonResponse({ returnCode: '78', returnMessage: 'Transaction not found.' }, 404);
+          }
+          return jsonResponse({ authorization: tx }, 200);
+        }
+
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        VERCEL: '1',
+        VERCEL_ENV: 'preview',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sandbox-secret-not-exposed',
+      }),
+    });
+
+    const { client: mockSb, state } = createMockSupabase({
+      ordersList: [
+        {
+          id: 101,
+          user_id: 42,
+          status: 'pending',
+          total_amount: 497,
+          installments_chosen: 1,
+          max_installments_snapshot: 12,
+          access_conditions_snapshot: { allow_cash_payment: true, accepted_payment_methods: ['credit_card'] },
+          coupon_code: null,
+        },
+        {
+          id: 102,
+          user_id: 42,
+          status: 'pending',
+          total_amount: 497,
+          installments_chosen: 1,
+          max_installments_snapshot: 12,
+          access_conditions_snapshot: { allow_cash_payment: true, accepted_payment_methods: ['credit_card'] },
+          coupon_code: null,
+        },
+      ],
+      paymentRecords: [],
+      confirmRpcResult: {
+        order_id: 101,
+        status: 'paid',
+        access_grants: [
+          {
+            id: 901,
+            experience_id: 1,
+            user_id: 42,
+            status: 'active',
+            origin_type: 'purchase',
+            origin_id: 101,
+          },
+        ],
+      },
+    });
+
+    const idem = new PaymentIdempotencyService({ executor: sharedRedis, renewIntervalMs: 0 });
+    const nonAdminMiddleware = (_req: any, res: any) =>
+      res.status(403).json({ error: 'Acesso restrito a administradoras.' });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: idem,
+          })
+        );
+        app.use(
+          '/api/admin',
+          createAdminRouter(() => mockSb, [], fakeAdminMiddleware, fakeAdminMiddleware, {
+            redeService,
+            idempotencyService: idem,
+          })
+        );
+        app.use(
+          '/api/admin-forbidden',
+          createAdminRouter(() => mockSb, [], nonAdminMiddleware, nonAdminMiddleware, {
+            redeService,
+            idempotencyService: idem,
+          })
+        );
+      },
+      async baseUrl => {
+        // 1) Transação aprovada no Sandbox
+        const approvedRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const approvedBody = await approvedRes.json();
+        assert.equal(approvedRes.status, 200);
+        assert.equal(approvedBody.status, 'paid');
+        assert.equal(approvedBody.transaction_id, '100124000000000001');
+        assert.equal(approvedBody.is_sandbox, true);
+        assert.equal(approvedBody.live_production_settlement, false);
+        assert.equal(state.paymentRecords?.length, 1);
+        assert.equal(state.paymentRecords?.[0].status, 'completed');
+        assert.equal(state.ordersList?.[0].status, 'paid');
+
+        // Confirma liberação real do acesso no EAD para a aluna 42 na experiência 1
+        const entAfterApprove = await checkUserEntitlement(mockSb, 42, 1);
+        assert.equal(entAfterApprove.hasValidOrigin, true);
+        assert.equal(entAfterApprove.activeGrants.length, 1);
+
+        // 2) Transação recusada no Sandbox (código 51) em outro pedido (102)
+        const declinedCard = createValidCard({ cardNumber: '5448 2800 0000 0015' });
+        const declinedRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 102, paymentMethod: 'credit_card', cardData: declinedCard }),
+        });
+        const declinedRaw = await declinedRes.text();
+        const declinedBody = JSON.parse(declinedRaw);
+        assert.equal(declinedRes.status, 400);
+        assert.equal(declinedBody.code, 'PAYMENT_DENIED');
+        assert.equal(declinedBody.details?.returnCode, '51');
+        assert.equal(declinedBody.details?.status, 'Denied');
+        assert.equal(declinedBody.details?.transactionId, '100124000000000002');
+        assert.equal(state.paymentRecords?.length, 1, 'Recusa não pode criar pagamento completed');
+        assert.equal(state.ordersList?.[1].status, 'pending');
+        assert.equal(declinedRaw.includes('5448280000000015'), false);
+        assert.equal(declinedRaw.includes('sandbox-secret-not-exposed'), false);
+
+        // 3) Consulta administrativa na Rede por TID e referência ORD-101
+        const forbiddenLookup = await fetch(`${baseUrl}/api/admin-forbidden/payments/rede/lookup?tid=100124000000000001`);
+        assert.equal(forbiddenLookup.status, 403);
+
+        const lookupRes = await fetch(
+          `${baseUrl}/api/admin/payments/rede/lookup?tid=100124000000000001&reference=ORD-101`
+        );
+        const lookupRaw = await lookupRes.text();
+        const lookupBody = JSON.parse(lookupRaw);
+        assert.equal(lookupRes.status, 200);
+        assert.equal(lookupBody.environment, 'sandbox');
+        assert.equal(lookupBody.isSandbox, true);
+        assert.equal(lookupBody.byTid?.status, 'Approved');
+        assert.equal(lookupBody.byTid?.returnCode, '00');
+        assert.equal(lookupBody.byTid?.authorizationCode, '842109');
+        assert.equal(lookupBody.byReference?.found, true);
+        assert.equal(lookupBody.byReference?.transaction?.transactionId, '100124000000000001');
+        assert.equal(lookupBody.localRecord?.order_id, 101);
+        assert.equal(lookupBody.localRecord?.order_status, 'paid');
+        assert.equal(lookupBody.localRecord?.payment_status, 'completed');
+        assert.equal(lookupBody.localRecord?.active_grants_count, 1);
+        assert.equal(lookupBody.localRecord?.revoked_grants_count, 0);
+        assert.equal(lookupRaw.includes('sandbox-secret-not-exposed'), false);
+        assert.ok(state.auditInserts.some(a => a.action === 'GATEWAY_TRANSACTION_LOOKUP'));
+        assert.ok(redeRequestedUrls.every(u => u.includes('sandbox-')));
+      }
+    );
+  });
+
+  it('42. Estorno administrativo no Sandbox valida pré-condições, consulta Rede antes de estornar, revoga apenas o acesso do pedido e sincroniza estado já estornado', async () => {
+    let refundPostCalls = 0;
+    let gatewayTxState: any = {
+      tid: '100124000000000099',
+      reference: 'ORD-501',
+      status: 'Approved',
+      returnCode: '00',
+      returnMessage: 'Success.',
+      amount: 49700,
+    };
+
+    const redeService = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-sbx-refund', expires_in: 1440 });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions/100124000000000099')) {
+          return jsonResponse({ authorization: gatewayTxState }, 200);
+        }
+        if (method === 'GET' && url.includes('/v2/transactions?reference=ORD-501')) {
+          return jsonResponse({ authorization: gatewayTxState }, 200);
+        }
+        if (method === 'POST' && url.includes('/v2/transactions/100124000000000099/refunds')) {
+          refundPostCalls++;
+          gatewayTxState = {
+            ...gatewayTxState,
+            status: 'Refunded',
+            returnCode: '359',
+            returnMessage: 'Refunded.',
+            refunds: [{ refundId: 'REF-SBX-501', amount: 49700, status: 'Done' }],
+          };
+          return jsonResponse({
+            tid: '100124000000000099',
+            refundId: 'REF-SBX-501',
+            returnCode: '359',
+            returnMessage: 'Refunded.',
+          });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions/100124000000000100')) {
+          return jsonResponse({
+            authorization: {
+              tid: '100124000000000100',
+              reference: 'ORD-502',
+              status: 'Refunded',
+              returnCode: '359',
+              amount: 29700,
+              refunds: [{ refundId: 'REF-PRE-EXISTING' }],
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        VERCEL: '1',
+        VERCEL_ENV: 'preview',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sandbox-secret',
+      }),
+    });
+
+    const { client: mockSb, state } = createMockSupabase({
+      ordersList: [
+        { id: 501, user_id: 42, status: 'paid', total_amount: 497 },
+        { id: 502, user_id: 42, status: 'paid', total_amount: 297 },
+        { id: 503, user_id: 42, status: 'paid', total_amount: 197 },
+      ],
+      paymentRecords: [
+        {
+          id: 81,
+          order_id: 501,
+          status: 'completed',
+          amount: 497,
+          gateway_transaction_id: '100124000000000099',
+        },
+        {
+          id: 82,
+          order_id: 502,
+          status: 'completed',
+          amount: 297,
+          gateway_transaction_id: '100124000000000100',
+        },
+        {
+          id: 83,
+          order_id: 503,
+          status: 'completed',
+          amount: 197,
+          gateway_transaction_id: '',
+        },
+      ],
+      grantedAccesses: [
+        { id: 910, user_id: 42, experience_id: 1, status: 'active', origin_type: 'purchase', origin_id: 501 },
+        { id: 911, user_id: 42, experience_id: 2, status: 'active', origin_type: 'manual_grant', origin_id: null },
+      ],
+    });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api/admin',
+          createAdminRouter(() => mockSb, [], fakeAdminMiddleware, fakeAdminMiddleware, {
+            redeService,
+          })
+        );
+      },
+      async baseUrl => {
+        // 1) Bloqueia estorno se gateway_transaction_id estiver ausente (não fabrica TID-${id})
+        const missingTidRes = await fetch(`${baseUrl}/api/admin/payments/83/refund`, { method: 'POST' });
+        const missingTidBody = await missingTidRes.json();
+        assert.equal(missingTidRes.status, 400);
+        assert.equal(missingTidBody.code, 'MISSING_TRANSACTION_ID');
+        assert.equal(refundPostCalls, 0);
+
+        // 2) Antes do estorno, aluna tem acesso ativo às experiências 1 e 2
+        assert.equal((await checkUserEntitlement(mockSb, 42, 1)).hasValidOrigin, true);
+        assert.equal((await checkUserEntitlement(mockSb, 42, 2)).hasValidOrigin, true);
+
+        // 3) Estorno real do pagamento 81 (pedido 501) -> Rede retorna 359 + REF-SBX-501 e revoga acesso da exp 1
+        const refundRes = await fetch(`${baseUrl}/api/admin/payments/81/refund`, { method: 'POST' });
+        const refundBody = await refundRes.json();
+        assert.equal(refundRes.status, 200);
+        assert.equal(refundBody.success, true);
+        assert.equal(refundBody.refund?.returnCode, '359');
+        assert.equal(refundBody.refund?.refundId, 'REF-SBX-501');
+        assert.equal(refundBody.grants_revoked, 1);
+        assert.equal(refundPostCalls, 1);
+        assert.equal(state.ordersList?.[0].status, 'refunded');
+        assert.equal(state.paymentRecords?.[0].status, 'refunded');
+
+        // Experiência 1 (compra estornada) revogada; experiência 2 (grant manual) preservada
+        assert.equal((await checkUserEntitlement(mockSb, 42, 1)).hasValidOrigin, false);
+        assert.equal((await checkUserEntitlement(mockSb, 42, 2)).hasValidOrigin, true);
+
+        // 4) Consulta após estorno reflete Refunded na Rede e 1 grant revogado localmente
+        const postLookupRes = await fetch(
+          `${baseUrl}/api/admin/payments/rede/lookup?tid=100124000000000099&reference=ORD-501`
+        );
+        const postLookupBody = await postLookupRes.json();
+        assert.equal(postLookupRes.status, 200);
+        assert.equal(postLookupBody.byTid?.status, 'Refunded');
+        assert.equal(postLookupBody.byTid?.refundId, 'REF-SBX-501');
+        assert.equal(postLookupBody.localRecord?.order_status, 'refunded');
+        assert.equal(postLookupBody.localRecord?.payment_status, 'refunded');
+        assert.equal(postLookupBody.localRecord?.active_grants_count, 0);
+        assert.equal(postLookupBody.localRecord?.revoked_grants_count, 1);
+
+        // 5) Se o pagamento 82 já constar Refunded na Rede, apenas sincroniza DB sem novo POST /refunds
+        const syncRes = await fetch(`${baseUrl}/api/admin/payments/82/refund`, { method: 'POST' });
+        const syncBody = await syncRes.json();
+        assert.equal(syncRes.status, 200);
+        assert.equal(syncBody.refund?.alreadyReversedOnGateway, true);
+        assert.equal(syncBody.refund?.refundId, 'REF-PRE-EXISTING');
+        assert.equal(refundPostCalls, 1, 'Não deve disparar novo POST /refunds se Rede já reporta Refunded');
+      }
+    );
+  });
+});
+
 
 
 

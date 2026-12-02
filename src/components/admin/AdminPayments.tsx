@@ -1,13 +1,60 @@
 import React, { useState, useEffect } from 'react';
-import { RefreshCw, RotateCcw, CheckCircle2, AlertCircle, X } from 'lucide-react';
+import { RefreshCw, RotateCcw, CheckCircle2, AlertCircle, X, Search } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { apiFetch } from '../../lib/api';
+
+interface RedeLookupTransactionSummary {
+  success: boolean;
+  environment: 'sandbox' | 'production';
+  isSandbox: boolean;
+  transactionId: string;
+  reference?: string;
+  status: string;
+  amount: number;
+  authorizationCode?: string;
+  nsu?: string;
+  refundId?: string;
+  returnCode?: string;
+  returnMessage?: string;
+  errorCode?: string;
+}
+
+interface RedeLookupResponse {
+  environment: 'sandbox' | 'production';
+  isSandbox: boolean;
+  checkedAt: string;
+  query: { tid: string | null; reference: string | null };
+  byTid: RedeLookupTransactionSummary | null;
+  byReference: {
+    found: boolean;
+    notFound: boolean;
+    reference: string;
+    returnCode?: string;
+    returnMessage?: string;
+    errorCode?: string;
+    transaction: RedeLookupTransactionSummary | null;
+  } | null;
+  localRecord: {
+    order_id: number;
+    order_status: string | null;
+    total_amount: number | null;
+    payment_id: number | null;
+    payment_status: string | null;
+    gateway_transaction_id: string | null;
+    active_grants_count: number;
+    revoked_grants_count: number;
+  } | null;
+}
 
 export default function AdminPayments() {
   const [payments, setPayments] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [processingRefundId, setProcessingRefundId] = useState<number | null>(null);
   const [confirmPayment, setConfirmPayment] = useState<any | null>(null);
+  const [lookupTid, setLookupTid] = useState('');
+  const [lookupReference, setLookupReference] = useState('');
+  const [lookingUp, setLookingUp] = useState(false);
+  const [lookupResult, setLookupResult] = useState<RedeLookupResponse | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   const loadPayments = async () => {
@@ -29,7 +76,30 @@ export default function AdminPayments() {
 
   const showBanner = (type: 'success' | 'error', message: string) => {
     setFeedback({ type, message });
-    setTimeout(() => setFeedback(null), 5000);
+    setTimeout(() => setFeedback(null), 7000);
+  };
+
+  const runRedeLookup = async (tidParam?: string, referenceParam?: string) => {
+    const tid = (tidParam ?? lookupTid).trim();
+    const reference = (referenceParam ?? lookupReference).trim();
+    if (!tid && !reference) {
+      showBanner('error', 'Informe um TID ou referência (ORD-{orderId}) para consultar na Rede.');
+      return;
+    }
+
+    setLookingUp(true);
+    setLookupResult(null);
+    try {
+      const qs = new URLSearchParams();
+      if (tid) qs.set('tid', tid);
+      if (reference) qs.set('reference', reference);
+      const data = await apiFetch<RedeLookupResponse>(`/api/admin/payments/rede/lookup?${qs.toString()}`);
+      setLookupResult(data);
+    } catch (err: any) {
+      showBanner('error', err?.message || 'Falha ao consultar transação na Rede.');
+    } finally {
+      setLookingUp(false);
+    }
   };
 
   const handleConfirmRefund = async () => {
@@ -42,10 +112,11 @@ export default function AdminPayments() {
         method: 'POST',
       });
       setConfirmPayment(null);
-      showBanner(
-        'success',
-        `Estorno processado na Rede (${data.grants_revoked ?? 0} direito(s) de acesso vinculado(s) revogado(s)).`
-      );
+      const metaParts: string[] = [];
+      if (data?.refund?.returnCode) metaParts.push(`código ${data.refund.returnCode}`);
+      if (data?.refund?.refundId) metaParts.push(`refundId ${data.refund.refundId}`);
+      metaParts.push(`${data.grants_revoked ?? 0} acesso(s) revogado(s)`);
+      showBanner('success', `Estorno processado na Rede (${metaParts.join(' · ')}).`);
       await loadPayments();
     } catch (err: any) {
       setConfirmPayment(null);
@@ -88,7 +159,9 @@ export default function AdminPayments() {
       <div className="flex items-center justify-between bg-white p-6 rounded-[32px] border border-slate-200">
         <div>
           <h3 className="font-bold text-slate-900 font-display text-lg">Transações & Pagamentos (e.Rede)</h3>
-          <p className="text-xs text-slate-500">Histórico de cobranças, autorizações e estornos com revogação seletiva por pedido.</p>
+          <p className="text-xs text-slate-500">
+            Histórico de cobranças, consulta real na Rede por TID/referência e estornos com revogação seletiva por pedido.
+          </p>
         </div>
 
         <button
@@ -97,6 +170,113 @@ export default function AdminPayments() {
         >
           <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />
         </button>
+      </div>
+
+      {/* Live Gateway Lookup */}
+      <div className="bg-white p-6 rounded-[32px] border border-slate-200 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 className="font-bold text-slate-900 font-display text-sm">
+              Consulta Real na API e.Rede v2 (TID e Referência ORD-{'{orderId}'})
+            </h4>
+            <p className="text-xs text-slate-500">
+              Consulta diretamente o gateway Rede (Sandbox ou Produção) e compara com o pedido/acessos no banco.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+          <input
+            type="text"
+            placeholder="TID (ex: 100322...)"
+            value={lookupTid}
+            onChange={e => setLookupTid(e.target.value)}
+            className="md:col-span-5 px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono outline-none"
+          />
+          <input
+            type="text"
+            placeholder="Referência (ex: ORD-123 ou 123)"
+            value={lookupReference}
+            onChange={e => setLookupReference(e.target.value)}
+            className="md:col-span-4 px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => runRedeLookup()}
+            disabled={lookingUp}
+            className="md:col-span-3 px-4 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-bold font-display hover:bg-slate-800 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+          >
+            <Search size={14} />
+            {lookingUp ? 'Consultando...' : 'Consultar na Rede'}
+          </button>
+        </div>
+
+        {lookupResult && (
+          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-600">
+              <span>Ambiente Rede: <strong>{lookupResult.environment}</strong> ({lookupResult.isSandbox ? 'Sandbox' : 'Produção'})</span>
+              <span>Consultado em: {new Date(lookupResult.checkedAt).toLocaleString('pt-BR')}</span>
+            </div>
+
+            {lookupResult.byTid && (
+              <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1">
+                <div className="font-bold text-slate-800 font-display">Consulta por TID</div>
+                <div className="font-mono text-[11px] text-slate-700 flex flex-wrap gap-x-4 gap-y-1">
+                  <span>Status: <strong>{lookupResult.byTid.status}</strong></span>
+                  <span>TID: {lookupResult.byTid.transactionId}</span>
+                  {lookupResult.byTid.reference ? <span>Ref: {lookupResult.byTid.reference}</span> : null}
+                  {lookupResult.byTid.returnCode ? <span>Código: {lookupResult.byTid.returnCode}</span> : null}
+                  {lookupResult.byTid.authorizationCode ? <span>Auth: {lookupResult.byTid.authorizationCode}</span> : null}
+                  {lookupResult.byTid.nsu ? <span>NSU: {lookupResult.byTid.nsu}</span> : null}
+                  {lookupResult.byTid.refundId ? <span>RefundId: {lookupResult.byTid.refundId}</span> : null}
+                </div>
+                {lookupResult.byTid.returnMessage && (
+                  <div className="text-slate-500">{lookupResult.byTid.returnMessage}</div>
+                )}
+              </div>
+            )}
+
+            {lookupResult.byReference && (
+              <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1">
+                <div className="font-bold text-slate-800 font-display">
+                  Consulta por Referência ({lookupResult.byReference.reference})
+                </div>
+                {lookupResult.byReference.found && lookupResult.byReference.transaction ? (
+                  <div className="font-mono text-[11px] text-slate-700 flex flex-wrap gap-x-4 gap-y-1">
+                    <span>Status: <strong>{lookupResult.byReference.transaction.status}</strong></span>
+                    <span>TID: {lookupResult.byReference.transaction.transactionId}</span>
+                    {lookupResult.byReference.transaction.returnCode ? (
+                      <span>Código: {lookupResult.byReference.transaction.returnCode}</span>
+                    ) : null}
+                    {lookupResult.byReference.transaction.refundId ? (
+                      <span>RefundId: {lookupResult.byReference.transaction.refundId}</span>
+                    ) : null}
+                  </div>
+                ) : (
+                  <div className="text-slate-500">
+                    {lookupResult.byReference.notFound
+                      ? `Não encontrada na Rede (código ${lookupResult.byReference.returnCode || '78'}).`
+                      : lookupResult.byReference.returnMessage || 'Não foi possível concluir a consulta por referência.'}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {lookupResult.localRecord && (
+              <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1">
+                <div className="font-bold text-slate-800 font-display">
+                  Registro Local no EAD (Pedido #{lookupResult.localRecord.order_id})
+                </div>
+                <div className="font-mono text-[11px] text-slate-700 flex flex-wrap gap-x-4 gap-y-1">
+                  <span>Status Pedido: <strong>{lookupResult.localRecord.order_status}</strong></span>
+                  <span>Status Pagamento: <strong>{lookupResult.localRecord.payment_status}</strong></span>
+                  <span>Acessos ativos: <strong>{lookupResult.localRecord.active_grants_count}</strong></span>
+                  <span>Acessos revogados: <strong>{lookupResult.localRecord.revoked_grants_count}</strong></span>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Table */}
@@ -119,7 +299,9 @@ export default function AdminPayments() {
                 <tr key={payment.id} className="hover:bg-slate-50/50 transition-colors">
                   <td className="px-8 py-5">
                     <div className="font-bold text-slate-800 text-xs font-mono">{payment.gateway_transaction_id || `TID-${payment.id}`}</div>
-                    <div className="text-[10px] text-slate-400 uppercase tabular-nums">Pedido #{payment.order_id} · e.Rede</div>
+                    <div className="text-[10px] text-slate-400 uppercase tabular-nums">
+                      Pedido #{payment.order_id} · ORD-{payment.order_id} · e.Rede
+                    </div>
                   </td>
                   <td className="px-6 py-5">
                     <div className="font-bold text-slate-800 text-sm font-display">{payment.user?.name || 'Aluna Poli'}</div>
@@ -145,15 +327,31 @@ export default function AdminPayments() {
                     {new Date(payment.paid_at || payment.created_at).toLocaleDateString('pt-BR')}
                   </td>
                   <td className="px-8 py-5 text-right">
-                    {payment.status === 'completed' && (
+                    <div className="flex items-center justify-end gap-2">
                       <button
-                        onClick={() => setConfirmPayment(payment)}
-                        disabled={processingRefundId === payment.id}
-                        className="px-3 py-1.5 bg-rose-50 text-rose-700 hover:bg-rose-100 rounded-xl text-xs font-bold font-display transition-all disabled:opacity-50 flex items-center gap-1.5 ml-auto"
+                        type="button"
+                        onClick={() => {
+                          const tid = payment.gateway_transaction_id || '';
+                          const ref = `ORD-${payment.order_id}`;
+                          setLookupTid(tid);
+                          setLookupReference(ref);
+                          runRedeLookup(tid, ref);
+                        }}
+                        className="px-3 py-1.5 bg-slate-100 text-slate-700 hover:bg-slate-200 rounded-xl text-xs font-bold font-display transition-all flex items-center gap-1"
                       >
-                        <RotateCcw size={12} /> {processingRefundId === payment.id ? 'Estornando...' : 'Estornar'}
+                        <Search size={12} /> Rede
                       </button>
-                    )}
+
+                      {payment.status === 'completed' && (
+                        <button
+                          onClick={() => setConfirmPayment(payment)}
+                          disabled={processingRefundId === payment.id}
+                          className="px-3 py-1.5 bg-rose-50 text-rose-700 hover:bg-rose-100 rounded-xl text-xs font-bold font-display transition-all disabled:opacity-50 flex items-center gap-1.5"
+                        >
+                          <RotateCcw size={12} /> {processingRefundId === payment.id ? 'Estornando...' : 'Estornar'}
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -206,3 +404,4 @@ export default function AdminPayments() {
     </div>
   );
 }
+

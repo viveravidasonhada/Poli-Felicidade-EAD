@@ -424,7 +424,12 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
             setSuccessResult(payData);
           }
         } catch (err: any) {
-          setCheckoutError(err?.message || 'Não foi possível concluir o pagamento. Verifique seus dados.');
+          const baseMessage = err?.message || 'Não foi possível concluir o pagamento. Verifique seus dados.';
+          const detailParts: string[] = [];
+          if (err?.details?.returnCode) detailParts.push(`Código Rede: ${err.details.returnCode}`);
+          if (err?.details?.status) detailParts.push(`Status: ${err.details.status}`);
+          if (err?.details?.transactionId) detailParts.push(`TID: ${err.details.transactionId}`);
+          setCheckoutError(detailParts.length > 0 ? `${baseMessage} (${detailParts.join(' · ')})` : baseMessage);
         } finally {
           setProcessing(false);
         }
@@ -501,8 +506,16 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                 Parabéns! Sua Matrícula foi Confirmada
               </h2>
               <p className="text-sm text-slate-600 max-w-md mx-auto">
-                Seu pagamento foi aprovado com sucesso via <span className="font-bold text-brand-secondary">e.Rede</span> e seus direitos de acesso já foram liberados instantaneamente.
+                Seu pagamento foi aprovado com sucesso via <span className="font-bold text-brand-secondary">e.Rede</span>{' '}
+                {successResult.is_sandbox ? '(Ambiente Sandbox — sem cobrança financeira real)' : ''} e seus direitos de acesso já foram liberados instantaneamente.
               </p>
+              {successResult.order_id && (
+                <div className="inline-flex flex-wrap items-center justify-center gap-x-4 gap-y-1 px-4 py-2 rounded-2xl bg-slate-50 border border-slate-200 text-[11px] font-mono text-slate-600 mt-2">
+                  <span>Pedido #{successResult.order_id}</span>
+                  <span>Ref: ORD-{successResult.order_id}</span>
+                  {successResult.transaction_id ? <span>TID: {successResult.transaction_id}</span> : null}
+                </div>
+              )}
             </div>
 
             {successResult.granted_experiences && successResult.granted_experiences.length > 0 && (
