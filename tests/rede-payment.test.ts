@@ -1,0 +1,3540 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import express from 'express';
+import {
+  RedePaymentService,
+  RedeGatewayError,
+  buildOrderReference,
+  isLiveProductionFinancialApproval,
+} from '../server/services/payment/rede.js';
+import { createApp } from '../server/app.js';
+import {
+  RECONCILIATION_ACTIONS,
+  handlePostApprovalConfirmationFailure,
+} from '../server/services/payment/reconciliation.js';
+import {
+  PaymentIdempotencyService,
+  IdempotencyStoreUnavailableError,
+  type PaymentIdempotencyOptions,
+} from '../server/services/payment/idempotency.js';
+import {
+  InMemoryRedisExecutor,
+  UpstashRedisRestClient,
+} from '../server/services/payment/upstashRedis.js';
+import { createCommercialRouter, validateCreditCardInput } from '../server/routes/commercialRoutes.js';
+import { createAdminRouter } from '../server/routes/adminRoutes.js';
+import {
+  clearSensitiveCardFields,
+  createSubmitGuard,
+  executeProtectedCardSubmit,
+  filterEnabledPaymentMethods,
+} from '../src/lib/checkoutCardSecurity.js';
+
+function createTestIdempotency(overrides: Partial<PaymentIdempotencyOptions> = {}) {
+  const executor = overrides.executor || new InMemoryRedisExecutor({ nowProvider: overrides.nowProvider });
+  const service = new PaymentIdempotencyService({
+    executor,
+    lookupIntervalMs: 5,
+    unknownRetryGraceMs: 0,
+    ...overrides,
+  });
+  return { executor: executor as InMemoryRedisExecutor, service };
+}
+
+function jsonResponse(body: any, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function createValidCard(overrides: Record<string, any> = {}) {
+  const futureYear = new Date().getFullYear() + 2;
+  return {
+    cardNumber: '5448 2800 0000 0007',
+    cardHolderName: 'MARIANA SILVA',
+    expirationMonth: '12',
+    expirationYear: String(futureYear),
+    securityCode: '123',
+    installments: 1,
+    ...overrides,
+  };
+}
+
+interface MockSupabaseState {
+  order: any | null;
+  orderError?: { message: string } | null;
+  completedPayments?: any[];
+  paymentsQueryError?: { message: string } | null;
+  confirmRpcError?: { message: string } | null;
+  confirmRpcThrow?: Error | null;
+  confirmRpcResult?: any;
+  confirmRpcCalls: any[];
+  paymentInserts: any[];
+  auditInserts: any[];
+  grantedAccesses: any[];
+}
+
+function createMockSupabase(initial: Partial<MockSupabaseState> = {}) {
+  const state: MockSupabaseState = {
+    order: {
+      id: 101,
+      user_id: 42,
+      status: 'pending',
+      total_amount: 497,
+      installments_chosen: 1,
+      max_installments_snapshot: 12,
+      access_conditions_snapshot: {
+        allow_cash_payment: true,
+        accepted_payment_methods: ['credit_card', 'pix'],
+      },
+      coupon_code: null,
+    },
+    completedPayments: [],
+    confirmRpcResult: {
+      order_id: 101,
+      status: 'paid',
+      access_grants: [{ id: 901, experience_id: 1, user_id: 42, status: 'active' }],
+    },
+    confirmRpcCalls: [],
+    paymentInserts: [],
+    auditInserts: [],
+    grantedAccesses: [],
+    ...initial,
+  };
+
+  const client = {
+    from(table: string) {
+      if (table === 'orders') {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  async maybeSingle() {
+                    if (state.orderError) return { data: null, error: state.orderError };
+                    return { data: state.order, error: null };
+                  },
+                };
+              },
+            };
+          },
+        };
+      }
+
+      if (table === 'payments') {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  eq() {
+                    return {
+                      async limit() {
+                        if (state.paymentsQueryError) {
+                          return { data: null, error: state.paymentsQueryError };
+                        }
+                        return { data: state.completedPayments || [], error: null };
+                      },
+                    };
+                  },
+                };
+              },
+            };
+          },
+          async insert(rows: any[]) {
+            state.paymentInserts.push(...rows);
+            return { data: rows, error: null };
+          },
+        };
+      }
+
+      if (table === 'experiences') {
+        return {
+          select() {
+            return {
+              async in() {
+                return {
+                  data: [{ id: 1, title: 'Jornada Florescer', type: 'journey' }],
+                  error: null,
+                };
+              },
+            };
+          },
+        };
+      }
+
+      if (table === 'audit_logs') {
+        const buildSelectChain = () => {
+          const filters: Array<(row: any) => boolean> = [];
+          const chain: any = {
+            eq(col: string, val: any) {
+              filters.push(row => String(row[col]) === String(val));
+              return chain;
+            },
+            in(col: string, vals: any[]) {
+              const set = new Set(vals.map(String));
+              filters.push(row => set.has(String(row[col])));
+              return chain;
+            },
+            order() {
+              return chain;
+            },
+            limit() {
+              return chain;
+            },
+            then(resolve: any, reject?: any) {
+              const matched = state.auditInserts.filter(row => filters.every(fn => fn(row)));
+              return Promise.resolve({ data: matched, error: null }).then(resolve, reject);
+            },
+          };
+          return chain;
+        };
+
+        return {
+          select() {
+            return buildSelectChain();
+          },
+          async insert(rows: any[]) {
+            for (const row of rows) {
+              state.auditInserts.push({
+                id: state.auditInserts.length + 1,
+                created_at: new Date().toISOString(),
+                ...row,
+              });
+            }
+            return { data: rows, error: null };
+          },
+        };
+      }
+
+      return {
+        select() {
+          return {
+            eq() {
+              return {
+                async maybeSingle() {
+                  return { data: null, error: null };
+                },
+              };
+            },
+          };
+        },
+        async insert(rows: any[]) {
+          return { data: rows, error: null };
+        },
+      };
+    },
+
+    async rpc(fnName: string, args: any) {
+      if (fnName === 'confirm_order_payment') {
+        state.confirmRpcCalls.push(args);
+        if (state.confirmRpcThrow) {
+          throw state.confirmRpcThrow;
+        }
+        if (state.confirmRpcError) {
+          return { data: null, error: state.confirmRpcError };
+        }
+        if (state.order) {
+          state.order.status = 'paid';
+        }
+        if (Array.isArray(state.confirmRpcResult?.access_grants)) {
+          state.grantedAccesses.push(...state.confirmRpcResult.access_grants);
+        }
+        return { data: state.confirmRpcResult, error: null };
+      }
+      return { data: null, error: null };
+    },
+  };
+
+  return { client, state };
+}
+
+async function withTestServer(
+  setup: (app: express.Express) => void,
+  fn: (baseUrl: string) => Promise<void>
+) {
+  const app = express();
+  app.use(express.json());
+  setup(app);
+
+  const server = http.createServer(app);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  try {
+    await fn(`http://127.0.0.1:${port}`);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+}
+
+const fakeAuthMiddleware = (req: any, _res: any, next: any) => {
+  req.user = {
+    id: 42,
+    auth_user_id: '00000000-0000-0000-0000-000000000042',
+    name: 'Mariana Aluna',
+    email: 'mariana@example.com',
+    role: 'student',
+  };
+  next();
+};
+
+const fakeAdminMiddleware = (req: any, _res: any, next: any) => {
+  req.user = {
+    id: 1,
+    auth_user_id: '00000000-0000-0000-0000-000000000001',
+    name: 'Admin Poli',
+    email: 'viveravidasonhada@gmail.com',
+    role: 'admin',
+  };
+  next();
+};
+
+describe('RedePaymentService — Contrato oficial e.Rede v2 (OAuth 2.0)', () => {
+  it('1. OAuth 2.0 bem-sucedido em Sandbox e Produção (endpoints oficiais, Basic Auth, cache e testConnection real)', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), init });
+      return jsonResponse({
+        access_token: 'real-erede-jwt-token-abc',
+        token_type: 'Bearer',
+        expires_in: 1440,
+      });
+    };
+
+    const sandboxService = new RedePaymentService({
+      fetchFn: mockFetch,
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '12345678',
+        REDE_CLIENT_ID: 'sandbox-client-id-1234',
+        REDE_CLIENT_SECRET: 'sandbox-secret-xyz',
+      }),
+    });
+
+    const token1 = await sandboxService.getAccessToken();
+    assert.equal(token1.accessToken, 'real-erede-jwt-token-abc');
+    assert.equal(token1.environment, 'sandbox');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://rl7-sandbox-api.useredecloud.com.br/oauth2/token');
+    assert.equal(calls[0].init?.method, 'POST');
+    assert.equal(calls[0].init?.body, 'grant_type=client_credentials');
+    const headers = calls[0].init?.headers as Record<string, string>;
+    assert.equal(
+      headers.Authorization,
+      `Basic ${Buffer.from('sandbox-client-id-1234:sandbox-secret-xyz').toString('base64')}`
+    );
+
+    // Segunda chamada usa cache (sem bater na Rede novamente)
+    const token2 = await sandboxService.getAccessToken();
+    assert.equal(token2.accessToken, 'real-erede-jwt-token-abc');
+    assert.equal(calls.length, 1);
+
+    // testConnection força nova validação OAuth real
+    const testRes = await sandboxService.testConnection();
+    assert.equal(testRes.success, true);
+    assert.equal(testRes.authenticated, true);
+    assert.equal(testRes.mode, 'real_oauth');
+    assert.equal(testRes.code, 'OK');
+    assert.equal(calls.length, 2);
+
+    // Verifica URLs oficiais de produção
+    const prodService = new RedePaymentService({
+      fetchFn: mockFetch,
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '99887766',
+        REDE_CLIENT_ID: 'prod-client-id',
+        REDE_CLIENT_SECRET: 'prod-secret',
+      }),
+    });
+    const prodSummary = prodService.getConfigSummary();
+    assert.equal(prodSummary.environment, 'production');
+    assert.equal(prodSummary.authBaseUrl, 'https://api.userede.com.br/redelabs/oauth2/token');
+    assert.equal(prodSummary.apiBaseUrl, 'https://api.userede.com.br/erede/v2');
+  });
+
+  it('2. OAuth com credenciais inválidas retorna erro real (REDE_AUTH_FAILED), sem token fictício nem falso positivo', async () => {
+    const mockFetch: typeof fetch = async () =>
+      jsonResponse({ error: 'invalid_client', error_description: 'Client authentication failed' }, 401);
+
+    const service = new RedePaymentService({
+      fetchFn: mockFetch,
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '12345678',
+        REDE_CLIENT_ID: 'wrong-client',
+        REDE_CLIENT_SECRET: 'wrong-secret',
+      }),
+    });
+
+    await assert.rejects(
+      () => service.getAccessToken(),
+      (err: any) => err instanceof RedeGatewayError && err.code === 'REDE_AUTH_FAILED' && err.httpStatus === 401
+    );
+
+    const connTest = await service.testConnection();
+    assert.equal(connTest.success, false);
+    assert.equal(connTest.authenticated, false);
+    assert.equal(connTest.mode, 'real_oauth');
+    assert.equal(connTest.code, 'REDE_AUTH_FAILED');
+    assert.equal(connTest.details.httpStatus, 401);
+
+    const cardRes = await service.processCreditCardPayment({
+      orderId: 500,
+      amount: 199.9,
+      ...createValidCard(),
+      customer: { name: 'Ana', email: 'ana@example.com' },
+    });
+    assert.equal(cardRes.success, false);
+    assert.equal(cardRes.status, 'Error');
+    assert.equal(cardRes.errorCode, 'REDE_AUTH_FAILED');
+  });
+
+  it('3. Credenciais ausentes não geram emulação/aprovação e testConnection distingue modo unconfigured', async () => {
+    let fetchCalled = 0;
+    const service = new RedePaymentService({
+      fetchFn: async () => {
+        fetchCalled++;
+        return jsonResponse({});
+      },
+      envProvider: () => ({ REDE_ENVIRONMENT: 'sandbox' }),
+    });
+
+    const connTest = await service.testConnection();
+    assert.equal(connTest.success, false);
+    assert.equal(connTest.authenticated, false);
+    assert.equal(connTest.mode, 'unconfigured');
+    assert.equal(connTest.code, 'REDE_CREDENTIALS_MISSING');
+    assert.equal(fetchCalled, 0);
+
+    const cardRes = await service.processCreditCardPayment({
+      orderId: 501,
+      amount: 100,
+      ...createValidCard(),
+      customer: { name: 'Ana', email: 'ana@example.com' },
+    });
+    assert.equal(cardRes.success, false);
+    assert.equal(cardRes.status, 'Error');
+    assert.equal(cardRes.errorCode, 'REDE_CREDENTIALS_MISSING');
+    assert.equal(fetchCalled, 0);
+  });
+
+  it('4. Timeout na Rede (AbortController) retorna REDE_TIMEOUT sem aprovar transação', async () => {
+    const hangingFetch: typeof fetch = (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const abortErr = new Error('The operation was aborted.');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        });
+      });
+
+    const service = new RedePaymentService({
+      fetchFn: hangingFetch,
+      timeoutMs: 40,
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '99887766',
+        REDE_CLIENT_ID: 'prod-id',
+        REDE_CLIENT_SECRET: 'prod-secret',
+      }),
+    });
+
+    const cardRes = await service.processCreditCardPayment({
+      orderId: 502,
+      amount: 250,
+      ...createValidCard(),
+      customer: { name: 'Ana', email: 'ana@example.com' },
+    });
+    assert.equal(cardRes.success, false);
+    assert.equal(cardRes.status, 'Error');
+    assert.equal(cardRes.errorCode, 'REDE_TIMEOUT');
+  });
+
+  it('5. Captura, consulta (bloco authorization) e estorno (códigos 359, 360 e erro) seguem contrato e.Rede v2', async () => {
+    let stage = 'capture';
+    const service = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-v2', expires_in: 1440 });
+        }
+        if (init?.method === 'PUT' && url.includes('/transactions/TID123')) {
+          return jsonResponse({ tid: 'TID123', nsu: '991122', returnCode: '00', returnMessage: 'Success.', amount: 49700 });
+        }
+        if (init?.method === 'GET' && url.includes('/transactions/TID123')) {
+          return jsonResponse({
+            authorization: {
+              tid: 'TID123',
+              nsu: '991122',
+              authorizationCode: 'AUTH99',
+              status: 'Approved',
+              amount: 49700,
+              returnCode: '00',
+              returnMessage: 'Success.',
+            },
+          });
+        }
+        if (init?.method === 'POST' && url.includes('/transactions/TID123/refunds')) {
+          if (stage === 'refund-359') {
+            return jsonResponse({ tid: 'TID123', refundId: 'REF1', returnCode: '359', returnMessage: 'Refund successful.' });
+          }
+          if (stage === 'refund-360') {
+            return jsonResponse({ tid: 'TID123', refundId: 'REF2', returnCode: '360', returnMessage: 'Refund request has been successful.' });
+          }
+          return jsonResponse({ tid: 'TID123', returnCode: '369', returnMessage: 'Refund denied.' }, 422);
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '12345678',
+        REDE_CLIENT_ID: 'cid',
+        REDE_CLIENT_SECRET: 'csec',
+      }),
+    });
+
+    const captureRes = await service.captureTransaction('TID123', 497);
+    assert.equal(captureRes.success, true);
+    assert.equal(captureRes.status, 'Approved');
+    assert.equal(captureRes.returnCode, '00');
+
+    const queryRes = await service.getTransaction('TID123');
+    assert.equal(queryRes.success, true);
+    assert.equal(queryRes.status, 'Approved');
+    assert.equal(queryRes.amount, 497);
+    assert.equal(queryRes.authorizationCode, 'AUTH99');
+
+    stage = 'refund-359';
+    const ref359 = await service.refundTransaction('TID123', 497);
+    assert.equal(ref359.success, true);
+    assert.equal(ref359.status, 'Refunded');
+    assert.equal(ref359.refundId, 'REF1');
+
+    stage = 'refund-360';
+    const ref360 = await service.refundTransaction('TID123', 497);
+    assert.equal(ref360.success, true);
+    assert.equal(ref360.status, 'Pending');
+    assert.equal(ref360.refundId, 'REF2');
+
+    stage = 'refund-error';
+    const refErr = await service.refundTransaction('TID123', 497);
+    assert.equal(refErr.success, false);
+    assert.equal(refErr.status, 'Error');
+  });
+});
+
+describe('POST /api/checkout/pay — Segurança, Validação, Idempotência e Preservação Financeira', () => {
+  it('6. Cartão aprovado em Sandbox chama e.Rede v2, executa confirm_order_payment e libera acessos', async () => {
+    const redeCalls: Array<{ url: string; body?: string; headers?: Record<string, string> }> = [];
+    const redeService = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        redeCalls.push({
+          url,
+          body: typeof init?.body === 'string' ? init.body : undefined,
+          headers: init?.headers as Record<string, string>,
+        });
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'sandbox-real-token', expires_in: 1440 });
+        }
+        return jsonResponse({
+          tid: '10032204221444268457',
+          nsu: '881709007',
+          authorizationCode: 'F8RNNN',
+          returnCode: '00',
+          returnMessage: 'Success.',
+          amount: 49700,
+        });
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '12345678',
+        REDE_CLIENT_ID: 'sb-cid',
+        REDE_CLIENT_SECRET: 'sb-secret',
+      }),
+    });
+
+    const { client: mockSb, state } = createMockSupabase();
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            orderId: 101,
+            paymentMethod: 'credit_card',
+            cardData: createValidCard(),
+          }),
+        });
+        const body = await res.json();
+
+        assert.equal(res.status, 200);
+        assert.equal(body.success, true);
+        assert.equal(body.status, 'paid');
+        assert.equal(body.transaction_id, '10032204221444268457');
+        assert.equal(body.granted_experiences.length, 1);
+        assert.equal(state.confirmRpcCalls.length, 1);
+        assert.equal(state.grantedAccesses.length, 1);
+
+        // Valida cabeçalho oficial Transaction-Response e payload
+        const txCall = redeCalls.find(c => c.url.endsWith('/v2/transactions'));
+        assert.ok(txCall, 'Deveria chamar /v2/transactions');
+        assert.equal(txCall.headers?.['Transaction-Response'], 'brand-return-opened');
+        assert.equal(txCall.headers?.Authorization, 'Bearer sandbox-real-token');
+
+        // Nunca expor número de cartão ou CVV no retorno
+        const rawText = JSON.stringify(body);
+        assert.equal(rawText.includes('5448280000000007'), false);
+      }
+    );
+  });
+
+  it('7. Cartão recusado pela operadora retorna HTTP 400 (PAYMENT_DENIED) e nunca libera acesso', async () => {
+    const redeService = new RedePaymentService({
+      fetchFn: async input => {
+        if (String(input).endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'sandbox-real-token', expires_in: 1440 });
+        }
+        return jsonResponse(
+          {
+            tid: '10032204221444268999',
+            returnCode: '51',
+            returnMessage: 'Insufficient funds.',
+          },
+          422
+        );
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '12345678',
+        REDE_CLIENT_ID: 'sb-cid',
+        REDE_CLIENT_SECRET: 'sb-secret',
+      }),
+    });
+
+    const { client: mockSb, state } = createMockSupabase();
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            orderId: 101,
+            paymentMethod: 'credit_card',
+            cardData: createValidCard(),
+          }),
+        });
+        const body = await res.json();
+
+        assert.equal(res.status, 400);
+        assert.equal(body.code, 'PAYMENT_DENIED');
+        assert.equal(state.confirmRpcCalls.length, 0);
+        assert.equal(state.paymentInserts.length, 0);
+        assert.equal(state.grantedAccesses.length, 0);
+        assert.equal(state.order.status, 'pending');
+      }
+    );
+  });
+
+  it('8. Dados de cartão ausentes ou inválidos retornam HTTP 400 sem chamar a Rede, sem gravar pagamento e sem conceder acesso', async () => {
+    // Validação direta de bordas (mês inválido, cartão expirado, CVV inválido)
+    assert.equal(validateCreditCardInput(undefined).valid, false);
+    assert.equal(validateCreditCardInput(createValidCard({ expirationMonth: '13' })).valid, false);
+    assert.equal(validateCreditCardInput(createValidCard({ expirationYear: '2020' })).valid, false);
+    assert.equal(validateCreditCardInput(createValidCard({ securityCode: '12' })).valid, false);
+    assert.equal(validateCreditCardInput(createValidCard({ cardNumber: '1234' })).valid, false);
+
+    let redeFetchCalls = 0;
+    const redeService = new RedePaymentService({
+      fetchFn: async () => {
+        redeFetchCalls++;
+        return jsonResponse({});
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '12345678',
+        REDE_CLIENT_ID: 'sb-cid',
+        REDE_CLIENT_SECRET: 'sb-secret',
+      }),
+    });
+
+    const { client: mockSb, state } = createMockSupabase();
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const invalidPayloads = [
+          { orderId: 101, paymentMethod: 'credit_card' }, // sem cardData
+          { orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard({ cardNumber: '' }) },
+          { orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard({ securityCode: '' }) },
+          { orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard({ cardHolderName: 'A' }) },
+        ];
+
+        for (const payload of invalidPayloads) {
+          const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const body = await res.json();
+          assert.equal(res.status, 400);
+          assert.equal(body.code, 'INVALID_CARD_DATA');
+        }
+
+        assert.equal(redeFetchCalls, 0);
+        assert.equal(state.confirmRpcCalls.length, 0);
+        assert.equal(state.paymentInserts.length, 0);
+        assert.equal(state.grantedAccesses.length, 0);
+      }
+    );
+  });
+
+  it('9. Requisição duplicada (concorrente em voo e sequencial já paga) bloqueia cobrança dupla na Rede', async () => {
+    let txCalls = 0;
+    let releaseTx!: () => void;
+    const txBarrier = new Promise<void>(resolve => {
+      releaseTx = resolve;
+    });
+
+    const redeService = new RedePaymentService({
+      fetchFn: async input => {
+        const url = String(input);
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-dup', expires_in: 1440 });
+        }
+        txCalls++;
+        await txBarrier;
+        return jsonResponse({
+          tid: 'TID-DUP-1',
+          nsu: '111222',
+          authorizationCode: 'AUTH1',
+          returnCode: '00',
+          returnMessage: 'Success.',
+        });
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '12345678',
+        REDE_CLIENT_ID: 'sb-cid',
+        REDE_CLIENT_SECRET: 'sb-secret',
+      }),
+    });
+
+    const { client: mockSb, state } = createMockSupabase();
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const sendPay = () =>
+          fetch(`${baseUrl}/api/checkout/pay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              orderId: 101,
+              paymentMethod: 'credit_card',
+              cardData: createValidCard(),
+            }),
+          });
+
+        // 1ª requisição inicia e aguarda barreira na Rede
+        const firstPromise = sendPay();
+        await new Promise(resolve => setTimeout(resolve, 40));
+
+        // 2ª requisição concorrente para o mesmo pedido -> 409 PAYMENT_IN_PROGRESS
+        const concurrentRes = await sendPay();
+        const concurrentBody = await concurrentRes.json();
+        assert.equal(concurrentRes.status, 409);
+        assert.equal(concurrentBody.code, 'PAYMENT_IN_PROGRESS');
+
+        // Libera a 1ª requisição
+        releaseTx();
+        const firstRes = await firstPromise;
+        assert.equal(firstRes.status, 200);
+        assert.equal(txCalls, 1);
+
+        // 3ª requisição sequencial após pedido pago -> 409 ORDER_ALREADY_PAID sem chamar Rede
+        const afterPaidRes = await sendPay();
+        const afterPaidBody = await afterPaidRes.json();
+        assert.equal(afterPaidRes.status, 409);
+        assert.equal(afterPaidBody.code, 'ORDER_ALREADY_PAID');
+        assert.equal(txCalls, 1);
+
+        // 4ª simulação: pedido ainda 'pending', mas já existe pagamento completed em payments
+        state.order.status = 'pending';
+        state.completedPayments = [{ id: 777, status: 'completed' }];
+        const existingPayRes = await sendPay();
+        const existingPayBody = await existingPayRes.json();
+        assert.equal(existingPayRes.status, 409);
+        assert.equal(existingPayBody.code, 'PAYMENT_ALREADY_COMPLETED');
+        assert.equal(txCalls, 1);
+      }
+    );
+  });
+
+  it('10. OAuth inválido e timeout no checkout retornam erro real (503/504) sem liberar acesso', async () => {
+    const authFailService = new RedePaymentService({
+      fetchFn: async () => jsonResponse({ error: 'invalid_client' }, 401),
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '99887766',
+        REDE_CLIENT_ID: 'bad',
+        REDE_CLIENT_SECRET: 'bad',
+      }),
+    });
+
+    const { client: mockSb1, state: state1 } = createMockSupabase();
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb1, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: authFailService,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 503);
+        assert.equal(body.code, 'REDE_AUTH_FAILED');
+        assert.equal(state1.confirmRpcCalls.length, 0);
+        assert.equal(state1.grantedAccesses.length, 0);
+      }
+    );
+
+    const timeoutService = new RedePaymentService({
+      fetchFn: (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const e = new Error('aborted');
+            e.name = 'AbortError';
+            reject(e);
+          });
+        }),
+      timeoutMs: 35,
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '99887766',
+        REDE_CLIENT_ID: 'prod',
+        REDE_CLIENT_SECRET: 'prod',
+      }),
+    });
+
+    const { client: mockSb2, state: state2 } = createMockSupabase();
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb2, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: timeoutService,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 504);
+        assert.equal(body.code, 'REDE_TIMEOUT');
+        assert.equal(state2.confirmRpcCalls.length, 0);
+        assert.equal(state2.grantedAccesses.length, 0);
+      }
+    );
+  });
+
+  it('11. Falha de persistência no Supabase e falha na RPC confirm_order_payment nunca confirmam nem liberam acesso', async () => {
+    let redeCalls = 0;
+    const redeService = new RedePaymentService({
+      fetchFn: async input => {
+        redeCalls++;
+        if (String(input).endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-ok', expires_in: 1440 });
+        }
+        return jsonResponse({ tid: 'TID-DB-FAIL', returnCode: '00', returnMessage: 'Success.' });
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '99887766',
+        REDE_CLIENT_ID: 'cid',
+        REDE_CLIENT_SECRET: 'csec',
+      }),
+    });
+
+    // Caso A: Supabase indisponível (null) em produção -> bloqueia ANTES de chamar a Rede
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => null, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 503);
+        assert.equal(body.code, 'DATABASE_UNAVAILABLE');
+        assert.equal(redeCalls, 0);
+      }
+    );
+
+    // Caso B: Erro de leitura no Supabase antes da Rede -> bloqueia sem chamar a Rede
+    const { client: dbReadErrClient } = createMockSupabase({
+      orderError: { message: 'connection terminated unexpectedly' },
+    });
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => dbReadErrClient, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 500);
+        assert.equal(body.code, 'DATABASE_ERROR');
+        assert.equal(redeCalls, 0);
+      }
+    );
+
+    // Caso C: Falha na RPC confirm_order_payment após aprovação na Rede -> HTTP 502 e zero acesso concedido
+    const { client: rpcErrClient, state: rpcErrState } = createMockSupabase({
+      confirmRpcError: { message: 'deadlock detected in confirm_order_payment' },
+    });
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => rpcErrClient, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 502);
+        assert.equal(body.code, 'PAYMENT_CONFIRMATION_FAILED');
+        assert.equal(body.transaction_id, 'TID-DB-FAIL');
+        assert.equal(body.status, undefined);
+        assert.equal(body.granted_experiences, undefined);
+        assert.equal(rpcErrState.grantedAccesses.length, 0);
+        assert.equal(rpcErrState.order.status, 'pending');
+      }
+    );
+  });
+});
+
+describe('Rotas Administrativas Rede (/api/admin/settings/rede)', () => {
+  it('12. GET retorna somente status mascarado das variáveis de ambiente e PUT é bloqueado (HTTP 405)', async () => {
+    const redeService = new RedePaymentService({
+      fetchFn: async () => jsonResponse({ access_token: 'real-tok', expires_in: 1440 }),
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '12345678',
+        REDE_CLIENT_ID: 'client-id-secret-value-9999',
+        REDE_CLIENT_SECRET: 'super-secret-never-expose',
+      }),
+    });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api/admin',
+          createAdminRouter(() => null, [], fakeAdminMiddleware, fakeAdminMiddleware, { redeService })
+        );
+      },
+      async baseUrl => {
+        const getRes = await fetch(`${baseUrl}/api/admin/settings/rede`);
+        const summary = await getRes.json();
+        assert.equal(getRes.status, 200);
+        assert.equal(summary.readOnly, true);
+        assert.equal(summary.configSource, 'environment_variables');
+        assert.equal(summary.environment, 'sandbox');
+        assert.equal(summary.credentialsComplete, true);
+        assert.equal(JSON.stringify(summary).includes('super-secret-never-expose'), false);
+        assert.equal(JSON.stringify(summary).includes('client-id-secret-value-9999'), false);
+
+        const putRes = await fetch(`${baseUrl}/api/admin/settings/rede`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            environment: 'production',
+            merchantId: '00000000',
+            clientId: 'clie••••9999',
+            clientSecret: 'hacked',
+          }),
+        });
+        const putBody = await putRes.json();
+        assert.equal(putRes.status, 405);
+        assert.equal(putBody.code, 'CONFIG_MANAGED_BY_ENV');
+
+        // Confirma que nada foi alterado em memória
+        const afterGet = await (await fetch(`${baseUrl}/api/admin/settings/rede`)).json();
+        assert.equal(afterGet.environment, 'sandbox');
+        assert.equal(afterGet.merchantIdMasked, summary.merchantIdMasked);
+      }
+    );
+  });
+});
+
+describe('Fase 1.2 — Correção A: Bloqueio definitivo do PIX em produção', () => {
+  it('13. PIX em produção é bloqueado em create-order, pay, processPixPayment e payment-capabilities (zero QR Code fictício)', async () => {
+    const prodService = new RedePaymentService({
+      fetchFn: async () => jsonResponse({ access_token: 'tok', expires_in: 1440 }),
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'prod-secret',
+      }),
+    });
+
+    // 1) Serviço direto nunca gera QR Code fictício em produção
+    const directPix = await prodService.processPixPayment({
+      orderId: 700,
+      amount: 497,
+      customer: { name: 'Ana', email: 'ana@example.com' },
+    });
+    assert.equal(directPix.success, false);
+    assert.equal(directPix.errorCode, 'PIX_UNAVAILABLE_IN_PRODUCTION');
+    assert.equal(directPix.pixQrCode, undefined);
+    assert.equal(directPix.pixQrCodeText, undefined);
+    assert.equal(directPix.transactionId, '');
+
+    const { client: mockSb, state } = createMockSupabase();
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: prodService,
+          })
+        );
+      },
+      async baseUrl => {
+        // 2) Endpoint de capacidades indica autoridade do backend
+        const capRes = await fetch(`${baseUrl}/api/checkout/payment-capabilities`);
+        const caps = await capRes.json();
+        assert.equal(capRes.status, 200);
+        assert.equal(caps.environment, 'production');
+        assert.equal(caps.credit_card, true);
+        assert.equal(caps.pix, false);
+        assert.equal(caps.pix_sandbox_confirmation, false);
+        assert.ok(caps.pix_unavailable_reason);
+
+        // 3) POST /api/checkout/pay bloqueia PIX em produção antes de gravar pagamento
+        const payRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'pix' }),
+        });
+        const payBody = await payRes.json();
+        assert.equal(payRes.status, 400);
+        assert.equal(payBody.code, 'PIX_UNAVAILABLE_IN_PRODUCTION');
+        assert.equal(payBody.pix_qr_code, undefined);
+        assert.equal(state.paymentInserts.length, 0);
+        assert.equal(state.confirmRpcCalls.length, 0);
+        assert.equal(state.grantedAccesses.length, 0);
+
+        // 4) POST /api/checkout/create-order bloqueia PIX em produção (usando oferta seed offline)
+        const offlineApp = express();
+        offlineApp.use(express.json());
+        offlineApp.use(
+          '/api',
+          createCommercialRouter(() => null, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: prodService,
+          })
+        );
+        const srv2 = http.createServer(offlineApp);
+        await new Promise<void>(r => srv2.listen(0, '127.0.0.1', r));
+        const addr2 = srv2.address();
+        const port2 = typeof addr2 === 'object' && addr2 ? addr2.port : 0;
+        try {
+          const createRes = await fetch(`http://127.0.0.1:${port2}/api/checkout/create-order`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ productId: 1, paymentMethod: 'pix' }),
+          });
+          const createBody = await createRes.json();
+          assert.equal(createRes.status, 400);
+          assert.equal(createBody.code, 'PIX_UNAVAILABLE_IN_PRODUCTION');
+        } finally {
+          await new Promise<void>(r => srv2.close(() => r()));
+        }
+      }
+    );
+  });
+
+  it('14. Confirmação manual de PIX sandbox é bloqueada em produção e em sandbox com credenciais reais (HTTP 403)', async () => {
+    const prodService = new RedePaymentService({
+      fetchFn: async () => jsonResponse({}),
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'prod-secret',
+      }),
+    });
+
+    const { client: mockSb, state } = createMockSupabase();
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: prodService,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/orders/101/confirm-sandbox-pix`, {
+          method: 'POST',
+        });
+        const body = await res.json();
+        assert.equal(res.status, 403);
+        assert.equal(body.code, 'SANDBOX_PIX_DISABLED');
+        assert.equal(state.confirmRpcCalls.length, 0);
+        assert.equal(state.grantedAccesses.length, 0);
+      }
+    );
+  });
+});
+
+describe('Fase 1.2 — Correção B: Conciliação, consulta por reference e reversão controlada', () => {
+  it('15. Falha em confirm_order_payment após aprovação consulta estado na Rede antes de estornar, registra auditoria e nunca libera acesso', async () => {
+    // Subcaso A: Estorno síncrono 359 bem-sucedido
+    const callSequenceA: string[] = [];
+    const serviceA = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-rev-a', expires_in: 1440 });
+        }
+        callSequenceA.push(`${method} ${url}`);
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          return jsonResponse({ tid: 'TID-REV-OK', returnCode: '00', returnMessage: 'Success.', amount: 49700 });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions/TID-REV-OK')) {
+          return jsonResponse({
+            authorization: { tid: 'TID-REV-OK', status: 'Approved', returnCode: '00', amount: 49700 },
+          });
+        }
+        if (method === 'POST' && url.includes('/v2/transactions/TID-REV-OK/refunds')) {
+          return jsonResponse({ tid: 'TID-REV-OK', refundId: 'REF-AUTO-1', returnCode: '359', returnMessage: 'Refund successful.' });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'secret',
+      }),
+    });
+
+    const { client: sbA, state: stateA } = createMockSupabase({
+      confirmRpcError: { message: 'deadlock on confirm_order_payment' },
+    });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => sbA, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: serviceA,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+
+        assert.equal(res.status, 502);
+        assert.equal(body.code, 'PAYMENT_CONFIRMATION_FAILED');
+        assert.equal(body.reconciliation.reversed, true);
+        assert.equal(body.reconciliation.status, 'refunded');
+        assert.equal(body.reconciliation.refundId, 'REF-AUTO-1');
+        assert.equal(body.reconciliation.requiresManualAction, false);
+        assert.equal(stateA.grantedAccesses.length, 0);
+        assert.equal(stateA.order.status, 'pending');
+
+        // Verifica ordem estrita: POST /transactions -> GET /transactions/{tid} -> POST /transactions/{tid}/refunds
+        assert.equal(callSequenceA.length, 3);
+        assert.ok(callSequenceA[0].startsWith('POST ') && callSequenceA[0].endsWith('/v2/transactions'));
+        assert.ok(callSequenceA[1].startsWith('GET ') && callSequenceA[1].includes('/v2/transactions/TID-REV-OK'));
+        assert.ok(callSequenceA[2].startsWith('POST ') && callSequenceA[2].includes('/v2/transactions/TID-REV-OK/refunds'));
+
+        const actions = stateA.auditInserts.map(a => a.action);
+        assert.ok(actions.includes(RECONCILIATION_ACTIONS.CONFIRMATION_FAILED));
+        assert.ok(actions.includes(RECONCILIATION_ACTIONS.AUTO_REVERSAL_SUCCEEDED));
+      }
+    );
+
+    // Subcaso B: Estorno falha na Rede -> registra PAYMENT_AUTO_REVERSAL_FAILED com requires_manual_action: true
+    const serviceB = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-rev-b', expires_in: 1440 });
+        }
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          return jsonResponse({ tid: 'TID-REV-FAIL', returnCode: '00', returnMessage: 'Success.', amount: 49700 });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions/TID-REV-FAIL')) {
+          return jsonResponse({
+            authorization: { tid: 'TID-REV-FAIL', status: 'Approved', returnCode: '00', amount: 49700 },
+          });
+        }
+        if (method === 'POST' && url.includes('/v2/transactions/TID-REV-FAIL/refunds')) {
+          return jsonResponse({ tid: 'TID-REV-FAIL', returnCode: '369', returnMessage: 'Refund denied.' }, 422);
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'secret',
+      }),
+    });
+
+    const { client: sbB, state: stateB } = createMockSupabase({
+      confirmRpcError: { message: 'database connection reset' },
+    });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => sbB, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: serviceB,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 502);
+        assert.equal(body.reconciliation.reversed, false);
+        assert.equal(body.reconciliation.status, 'refund_failed');
+        assert.equal(body.reconciliation.requiresManualAction, true);
+        assert.equal(stateB.grantedAccesses.length, 0);
+
+        const failAudit = stateB.auditInserts.find(a => a.action === RECONCILIATION_ACTIONS.AUTO_REVERSAL_FAILED);
+        assert.ok(failAudit);
+        assert.equal(failAudit.details.requires_manual_action, true);
+        assert.equal(failAudit.details.transaction_id, 'TID-REV-FAIL');
+      }
+    );
+  });
+
+  it('16. Timeout registra pendência e bloqueia nova cobrança quando Rede confirma Approved; libera retry apenas com código 78', async () => {
+    let phase: 'timeout' | 'lookup-approved' | 'lookup-78' | 'lookup-error' = 'timeout';
+    let postChargeCount = 0;
+
+    const redeService = new RedePaymentService({
+      timeoutMs: 40,
+      fetchFn: (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+
+        if (url.endsWith('/oauth2/token')) {
+          return Promise.resolve(jsonResponse({ access_token: 'tok-to', expires_in: 1440 }));
+        }
+
+        if (method === 'GET' && url.includes('/v2/transactions?reference=ORD-101')) {
+          if (phase === 'lookup-approved') {
+            return Promise.resolve(
+              jsonResponse({
+                authorization: {
+                  tid: 'TID-AFTER-TIMEOUT',
+                  status: 'Approved',
+                  returnCode: '00',
+                  amount: 49700,
+                },
+              })
+            );
+          }
+          if (phase === 'lookup-78') {
+            return Promise.resolve(
+              jsonResponse({ returnCode: '78', returnMessage: 'Transaction does not exist.' }, 404)
+            );
+          }
+          return Promise.resolve(jsonResponse({ returnMessage: 'Gateway unavailable' }, 503));
+        }
+
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          postChargeCount++;
+          if (phase === 'timeout') {
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                const e = new Error('aborted');
+                e.name = 'AbortError';
+                reject(e);
+              });
+            });
+          }
+          return Promise.resolve(
+            jsonResponse({ tid: 'TID-RETRY-OK', returnCode: '00', returnMessage: 'Success.', amount: 49700 })
+          );
+        }
+
+        return Promise.resolve(jsonResponse({}, 404));
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'secret',
+      }),
+    });
+
+    const { client: mockSb, state } = createMockSupabase();
+    const { service: idemA } = createTestIdempotency();
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: idemA,
+          })
+        );
+      },
+      async baseUrl => {
+        const doPay = () =>
+          fetch(`${baseUrl}/api/checkout/pay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+          });
+
+        // 1) Timeout -> 504 + registra PAYMENT_GATEWAY_TIMEOUT_PENDING
+        const r1 = await doPay();
+        assert.equal(r1.status, 504);
+        assert.equal(postChargeCount, 1);
+        assert.ok(state.auditInserts.some(a => a.action === RECONCILIATION_ACTIONS.GATEWAY_TIMEOUT_PENDING));
+
+        // 2) Nova tentativa enquanto consulta retorna erro (503) -> bloqueia (409) sem cobrar
+        phase = 'lookup-error';
+        const rErr = await doPay();
+        const bErr = await rErr.json();
+        assert.equal(rErr.status, 409);
+        assert.equal(bErr.code, 'PAYMENT_STATUS_UNKNOWN_RETRY_BLOCKED');
+        assert.equal(postChargeCount, 1);
+
+        // 3) Nova tentativa quando Rede confirma Approved -> bloqueia (409) em reconciliation_pending sem cobrar novamente
+        phase = 'lookup-approved';
+        const r2 = await doPay();
+        const b2 = await r2.json();
+        assert.equal(r2.status, 409);
+        assert.equal(b2.code, 'PAYMENT_RECONCILIATION_REQUIRED');
+        assert.equal(b2.transaction_id, 'TID-AFTER-TIMEOUT');
+        assert.equal(postChargeCount, 1);
+      }
+    );
+
+    // 4) Em pedido distinto após timeout + janela decorrida + 3 consultas 78 consecutivas -> libera retry com segurança
+    phase = 'timeout';
+    const { client: mockSbRetry, state: retryState } = createMockSupabase();
+    const { service: idemRetry } = createTestIdempotency({ maxLookupAttempts: 3, lookupIntervalMs: 5, unknownRetryGraceMs: 0 });
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSbRetry, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: idemRetry,
+          })
+        );
+      },
+      async baseUrl => {
+        const doPay = () =>
+          fetch(`${baseUrl}/api/checkout/pay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+          });
+
+        const rTimeout = await doPay();
+        assert.equal(rTimeout.status, 504);
+
+        phase = 'lookup-78';
+        const r3 = await doPay();
+        const b3 = await r3.json();
+        assert.equal(r3.status, 200);
+        assert.equal(b3.status, 'paid');
+        assert.equal(b3.transaction_id, 'TID-RETRY-OK');
+        assert.ok(retryState.auditInserts.some(a => a.action === RECONCILIATION_ACTIONS.RECONCILIATION_RESOLVED));
+      }
+    );
+  });
+
+  it('17. Consulta por reference (GET /v2/transactions?reference=...) trata encontrada, código 78 e erro de comunicação', async () => {
+    let mode: 'found' | 'not-found' | 'server-error' = 'found';
+    const capturedUrls: string[] = [];
+
+    const service = new RedePaymentService({
+      fetchFn: async input => {
+        const url = String(input);
+        capturedUrls.push(url);
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-ref', expires_in: 1440 });
+        }
+        if (mode === 'found') {
+          return jsonResponse({
+            authorization: {
+              tid: 'TID-BY-REF',
+              reference: 'ORD-505',
+              status: 'Approved',
+              returnCode: '00',
+              amount: 29900,
+            },
+          });
+        }
+        if (mode === 'not-found') {
+          return jsonResponse({ returnCode: '78', returnMessage: 'Transaction does not exist.' }, 404);
+        }
+        return jsonResponse({ returnMessage: 'Internal error' }, 500);
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'secret',
+      }),
+    });
+
+    const ref = buildOrderReference(505);
+    assert.equal(ref, 'ORD-505');
+
+    mode = 'found';
+    const foundRes = await service.getTransactionByReference(ref);
+    assert.equal(foundRes.found, true);
+    assert.equal(foundRes.notFound, false);
+    assert.equal(foundRes.transaction?.transactionId, 'TID-BY-REF');
+    assert.equal(foundRes.transaction?.status, 'Approved');
+    assert.equal(foundRes.transaction?.amount, 299);
+    assert.ok(capturedUrls.some(u => u.endsWith('/v2/transactions?reference=ORD-505')));
+
+    mode = 'not-found';
+    const notFoundRes = await service.getTransactionByReference(ref);
+    assert.equal(notFoundRes.found, false);
+    assert.equal(notFoundRes.notFound, true);
+    assert.equal(notFoundRes.returnCode, '78');
+
+    mode = 'server-error';
+    const errRes = await service.getTransactionByReference(ref);
+    assert.equal(errRes.found, false);
+    assert.equal(errRes.notFound, false);
+    assert.equal(errRes.errorCode, 'REDE_COMMUNICATION_ERROR');
+  });
+
+  it('18. Prevenção de estorno duplicado bloqueia segundo POST /refunds tanto por estado na Rede quanto por audit_logs', async () => {
+    let refundPostCalls = 0;
+
+    // Caso A: Transação já consta como Refunded na Rede (via refunds[].status = 'Done')
+    const alreadyRefundedService = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-dup-ref', expires_in: 1440 });
+        }
+        if (init?.method === 'GET' && url.includes('/v2/transactions/TID-ALREADY-REF')) {
+          return jsonResponse({
+            authorization: { tid: 'TID-ALREADY-REF', status: 'Approved', returnCode: '00', amount: 49700 },
+            refunds: [{ refundId: 'REF-PREV', status: 'Done', amount: 49700 }],
+          });
+        }
+        if (init?.method === 'POST' && url.includes('/refunds')) {
+          refundPostCalls++;
+          return jsonResponse({ tid: 'TID-ALREADY-REF', returnCode: '359' });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'secret',
+      }),
+    });
+
+    const { client: sbA } = createMockSupabase();
+    const resA = await handlePostApprovalConfirmationFailure({
+      sb: sbA,
+      redeService: alreadyRefundedService,
+      order: { id: 101, user_id: 42, total_amount: 497 },
+      paymentResult: {
+        success: true,
+        provider: 'rede',
+        environment: 'production',
+        transactionId: 'TID-ALREADY-REF',
+        status: 'Approved',
+        amount: 497,
+      },
+      customer: { name: 'Mariana', email: 'mariana@example.com' },
+      rpcError: new Error('rpc failed'),
+      attemptedReversals: new Set<string>(),
+    });
+
+    assert.equal(resA.status, 'already_reversed');
+    assert.equal(resA.attempted, false);
+    assert.equal(refundPostCalls, 0);
+
+    // Caso B: Segunda tentativa para mesmo TID já registrado em audit_logs -> bloqueada antes de chamar Rede
+    const resB = await handlePostApprovalConfirmationFailure({
+      sb: sbA,
+      redeService: alreadyRefundedService,
+      order: { id: 101, user_id: 42, total_amount: 497 },
+      paymentResult: {
+        success: true,
+        provider: 'rede',
+        environment: 'production',
+        transactionId: 'TID-ALREADY-REF',
+        status: 'Approved',
+        amount: 497,
+      },
+      customer: { name: 'Mariana', email: 'mariana@example.com' },
+      rpcError: new Error('rpc failed again'),
+      attemptedReversals: new Set<string>(),
+    });
+
+    assert.equal(resB.status, 'duplicate_prevented');
+    assert.equal(resB.attempted, false);
+    assert.equal(refundPostCalls, 0);
+  });
+
+  it('19. GET /api/admin/payments/reconciliation-pending identifica pendências que exigem ação manual e exclui casos resolvidos', async () => {
+    const { client: mockSb, state } = createMockSupabase();
+    const baseTime = Date.now() - 60_000;
+
+    state.auditInserts.push(
+      // Pedido 201: timeout pendente (EXIGE AÇÃO MANUAL)
+      {
+        id: 1,
+        action: RECONCILIATION_ACTIONS.GATEWAY_TIMEOUT_PENDING,
+        entity_type: 'order',
+        entity_id: '201',
+        details: { order_id: 201, reference: 'ORD-201', amount: 497, requires_manual_action: true },
+        created_at: new Date(baseTime + 1000).toISOString(),
+      },
+      // Pedido 202: falha pós-aprovação + falha na reversão (EXIGE AÇÃO MANUAL)
+      {
+        id: 2,
+        action: RECONCILIATION_ACTIONS.CONFIRMATION_FAILED,
+        entity_type: 'order',
+        entity_id: '202',
+        details: { order_id: 202, reference: 'ORD-202', transaction_id: 'TID-202', amount: 300, requires_manual_action: true },
+        created_at: new Date(baseTime + 2000).toISOString(),
+      },
+      {
+        id: 3,
+        action: RECONCILIATION_ACTIONS.AUTO_REVERSAL_FAILED,
+        entity_type: 'order',
+        entity_id: '202',
+        details: { order_id: 202, reference: 'ORD-202', transaction_id: 'TID-202', amount: 300, return_message: 'Refund denied', requires_manual_action: true },
+        created_at: new Date(baseTime + 3000).toISOString(),
+      },
+      // Pedido 203: falha pós-aprovação + estorno 359 concluído (RESOLVIDO -> NÃO DEVE APARECER)
+      {
+        id: 4,
+        action: RECONCILIATION_ACTIONS.CONFIRMATION_FAILED,
+        entity_type: 'order',
+        entity_id: '203',
+        details: { order_id: 203, reference: 'ORD-203', transaction_id: 'TID-203', amount: 150, requires_manual_action: true },
+        created_at: new Date(baseTime + 4000).toISOString(),
+      },
+      {
+        id: 5,
+        action: RECONCILIATION_ACTIONS.AUTO_REVERSAL_SUCCEEDED,
+        entity_type: 'order',
+        entity_id: '203',
+        details: { order_id: 203, reference: 'ORD-203', transaction_id: 'TID-203', refund_id: 'REF-203', return_code: '359', requires_manual_action: false },
+        created_at: new Date(baseTime + 5000).toISOString(),
+      }
+    );
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api/admin',
+          createAdminRouter(() => mockSb, [], fakeAdminMiddleware, fakeAdminMiddleware)
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/admin/payments/reconciliation-pending`);
+        const body = await res.json();
+        assert.equal(res.status, 200);
+        assert.equal(body.pending_count, 2);
+        const orderIds = body.items.map((i: any) => i.order_id).sort((a: number, b: number) => a - b);
+        assert.deepEqual(orderIds, [201, 202]);
+
+        const item202 = body.items.find((i: any) => i.order_id === 202);
+        assert.equal(item202.status, 'confirmation_failed_reversal_failed');
+        assert.equal(item202.transaction_id, 'TID-202');
+        assert.equal(item202.requires_manual_action, true);
+      }
+    );
+  });
+});
+
+describe('Fase 1.2 — Correção D: Limpeza de PAN/CVV e proteção contra duplo envio no frontend', () => {
+  it('20. Limpa PAN e CVV em sucesso e em erro, preserva campos não sensíveis, bloqueia duplo clique e filtra PIX em produção', async () => {
+    let cardState = {
+      cardNumber: '5448 2800 0000 0007',
+      cardHolderName: 'MARIANA SILVA',
+      expirationMonth: '12',
+      expirationYear: '2029',
+      securityCode: '987',
+      installments: 3,
+    };
+
+    const guard = createSubmitGuard();
+    let releaseRun!: () => void;
+    const barrier = new Promise<void>(r => {
+      releaseRun = r;
+    });
+
+    // 1) Fluxo bem-sucedido + bloqueio síncrono de duplo clique
+    const firstCall = executeProtectedCardSubmit({
+      guard,
+      isCreditCard: true,
+      onClearSensitiveFields: () => {
+        cardState = clearSensitiveCardFields(cardState);
+      },
+      run: async () => {
+        await barrier;
+        return 'ok';
+      },
+    });
+
+    // Segundo clique imediato enquanto o primeiro está em voo é bloqueado
+    const duplicateClick = await executeProtectedCardSubmit({
+      guard,
+      isCreditCard: true,
+      onClearSensitiveFields: () => {
+        cardState = clearSensitiveCardFields(cardState);
+      },
+      run: async () => 'should-not-run',
+    });
+    assert.equal(duplicateClick.executed, false);
+    assert.equal(guard.isLocked(), true);
+
+    releaseRun();
+    const firstResult = await firstCall;
+    assert.equal(firstResult.executed, true);
+    assert.equal(firstResult.result, 'ok');
+    assert.equal(guard.isLocked(), false);
+    assert.equal(cardState.cardNumber, '');
+    assert.equal(cardState.securityCode, '');
+    assert.equal(cardState.cardHolderName, 'MARIANA SILVA');
+    assert.equal(cardState.installments, 3);
+
+    // 2) Fluxo com exceção/erro TAMBÉM limpa PAN e CVV no finally e libera o lock
+    cardState = {
+      ...cardState,
+      cardNumber: '5448 2800 0000 0007',
+      securityCode: '456',
+    };
+
+    await assert.rejects(
+      () =>
+        executeProtectedCardSubmit({
+          guard,
+          isCreditCard: true,
+          onClearSensitiveFields: () => {
+            cardState = clearSensitiveCardFields(cardState);
+          },
+          run: async () => {
+            throw new Error('Gateway 503');
+          },
+        }),
+      /Gateway 503/
+    );
+
+    assert.equal(cardState.cardNumber, '');
+    assert.equal(cardState.securityCode, '');
+    assert.equal(guard.isLocked(), false);
+
+    // 3) Filtro de capacidades oculta PIX em produção
+    const prodMethods = filterEnabledPaymentMethods(['credit_card', 'pix'], {
+      provider: 'rede',
+      environment: 'production',
+      credit_card: true,
+      pix: false,
+      pix_sandbox_confirmation: false,
+      pix_unavailable_reason: 'Indisponível em produção',
+    });
+    assert.deepEqual(prodMethods, ['credit_card']);
+  });
+});
+
+describe('Fase 1.2 — Correção C: Idempotência distribuída (Upstash Redis REST) e concorrência multi-instância', () => {
+  it('21. Múltiplas instâncias Vercel paralelas (3 instâncias independentes) cobram exatamente 1 vez e retornam 409 PAYMENT_IN_PROGRESS às demais', async () => {
+    const sharedRedis = new InMemoryRedisExecutor();
+    const { client: sharedSb, state: sbState } = createMockSupabase();
+
+    let totalRedeChargeCalls = 0;
+    let releaseRede!: () => void;
+    const redeBarrier = new Promise<void>(resolve => {
+      releaseRede = resolve;
+    });
+
+    const makeRedeService = () =>
+      new RedePaymentService({
+        fetchFn: async (input, init) => {
+          const url = String(input);
+          if (url.endsWith('/oauth2/token')) {
+            return jsonResponse({ access_token: 'tok-multi', expires_in: 1440 });
+          }
+          if (init?.method === 'POST' && url.endsWith('/v2/transactions')) {
+            totalRedeChargeCalls++;
+            await redeBarrier;
+            return jsonResponse({
+              tid: 'TID-MULTI-ONLY-ONE',
+              returnCode: '00',
+              returnMessage: 'Success.',
+              amount: 49700,
+            });
+          }
+          return jsonResponse({}, 404);
+        },
+        envProvider: () => ({
+          REDE_ENVIRONMENT: 'production',
+          REDE_MERCHANT_ID: '37451853',
+          REDE_CLIENT_ID: '37451853',
+          REDE_CLIENT_SECRET: 'secret',
+        }),
+      });
+
+    // Cria 3 servidores Express completamente independentes (simulando 3 containers Vercel paralelos)
+    const startInstance = async () => {
+      const app = express();
+      app.use(express.json());
+      const idem = new PaymentIdempotencyService({ executor: sharedRedis, lookupIntervalMs: 5 });
+      app.use(
+        '/api',
+        createCommercialRouter(() => sharedSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+          redeService: makeRedeService(),
+          idempotencyService: idem,
+        })
+      );
+      const srv = http.createServer(app);
+      await new Promise<void>(r => srv.listen(0, '127.0.0.1', r));
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      return {
+        url: `http://127.0.0.1:${port}`,
+        close: () => new Promise<void>(r => srv.close(() => r())),
+      };
+    };
+
+    const [instA, instB, instC] = await Promise.all([startInstance(), startInstance(), startInstance()]);
+    try {
+      const payload = JSON.stringify({
+        orderId: 101,
+        paymentMethod: 'credit_card',
+        cardData: createValidCard(),
+      });
+      const fire = (baseUrl: string) =>
+        fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        }).then(async r => ({ status: r.status, body: await r.json() }));
+
+      const pA = fire(instA.url);
+      await new Promise(r => setTimeout(r, 35));
+      const [resB, resC] = await Promise.all([fire(instB.url), fire(instC.url)]);
+
+      // Instâncias concorrentes B e C bloqueadas imediatamente com 409 PAYMENT_IN_PROGRESS
+      assert.equal(resB.status, 409);
+      assert.equal(resB.body.code, 'PAYMENT_IN_PROGRESS');
+      assert.equal(resC.status, 409);
+      assert.equal(resC.body.code, 'PAYMENT_IN_PROGRESS');
+
+      releaseRede();
+      const resA = await pA;
+      assert.equal(resA.status, 200);
+      assert.equal(resA.body.status, 'paid');
+      assert.equal(resA.body.transaction_id, 'TID-MULTI-ONLY-ONE');
+
+      // Critério obrigatório: EXATAMENTE 1 cobrança enviada à Rede e 1 confirmação no banco
+      assert.equal(totalRedeChargeCalls, 1);
+      assert.equal(sbState.confirmRpcCalls.length, 1);
+
+      const attempt = await new PaymentIdempotencyService({ executor: sharedRedis }).getAttempt(101, 'production');
+      assert.equal(attempt?.status, 'approved');
+      assert.equal(attempt?.transactionId, 'TID-MULTI-ONLY-ONE');
+    } finally {
+      await Promise.all([instA.close(), instB.close(), instC.close()]);
+    }
+  });
+
+  it('22. Heartbeat renova lock ativo com controle de propriedade e liberação Lua nunca remove lock de outra instância', async () => {
+    // Parte A: Heartbeat mantém o lock vivo além do lease inicial
+    const liveRedis = new InMemoryRedisExecutor();
+    const idemLive = new PaymentIdempotencyService({
+      executor: liveRedis,
+      leaseMs: 120,
+      renewIntervalMs: 35,
+    });
+
+    const lockLive = await idemLive.acquireOrderLock(501, 'production');
+    assert.ok(lockLive);
+    await new Promise(r => setTimeout(r, 200)); // maior que leaseMs (120ms)
+    assert.equal(await lockLive.verifyOwnership(), true);
+    assert.equal(lockLive.isLost(), false);
+
+    // Enquanto renovado, segunda tentativa não consegue adquirir
+    const blockedLock = await idemLive.acquireOrderLock(501, 'production');
+    assert.equal(blockedLock, null);
+    assert.equal(await lockLive.release(), true);
+
+    // Parte B: Relógio virtual simula expiração do lock A e aquisição legítima por instância B
+    let virtualNow = 1_700_000_000_000;
+    const clockRedis = new InMemoryRedisExecutor({ nowProvider: () => virtualNow });
+    const idemClock = new PaymentIdempotencyService({
+      executor: clockRedis,
+      leaseMs: 20_000,
+      renewIntervalMs: 0, // sem timer real para controle determinístico
+      nowProvider: () => virtualNow,
+    });
+
+    const lockA = await idemClock.acquireOrderLock(502, 'production');
+    assert.ok(lockA);
+
+    // Avança o relógio além do TTL -> lock A expira
+    virtualNow += 25_000;
+    const lockB = await idemClock.acquireOrderLock(502, 'production');
+    assert.ok(lockB);
+    assert.notEqual(lockA.ownerToken, lockB.ownerToken);
+
+    // Instância A atrasada tenta renovar e liberar -> ambas operações devem falhar (retornar false)
+    assert.equal(await lockA.renewOnce(), false);
+    assert.equal(lockA.isLost(), true);
+    assert.equal(await lockA.release(), false);
+
+    // Lock de B permanece intacto!
+    assert.equal(await lockB.verifyOwnership(), true);
+    assert.equal(await lockB.release(), true);
+  });
+
+  it('23. Queda de instância durante chamada à Rede e expiração de lock em processamento NUNCA liberam cobrança duplicada (janela de propagação + polling)', async () => {
+    let virtualNow = 1_700_000_000_000;
+    const sharedRedis = new InMemoryRedisExecutor({ nowProvider: () => virtualNow });
+    let redePostCalls = 0;
+    let lookupCalls = 0;
+    let redeLookupMode: 'approved' | 'not-found' = 'approved';
+
+    const redeService = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-crash', expires_in: 1440 });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions?reference=')) {
+          lookupCalls++;
+          if (redeLookupMode === 'approved') {
+            return jsonResponse({
+              authorization: { tid: 'TID-CRASH-APPROVED', status: 'Approved', returnCode: '00', amount: 49700 },
+            });
+          }
+          return jsonResponse({ returnCode: '78', returnMessage: 'Transaction does not exist.' }, 404);
+        }
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          redePostCalls++;
+          return jsonResponse({ tid: 'TID-SAFE-RETRY', returnCode: '00', returnMessage: 'Success.', amount: 49700 });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'secret',
+      }),
+    });
+
+    const makeIdem = () =>
+      new PaymentIdempotencyService({
+        executor: sharedRedis,
+        leaseMs: 20_000,
+        renewIntervalMs: 0,
+        unknownRetryGraceMs: 30_000,
+        maxLookupAttempts: 3,
+        lookupIntervalMs: 0,
+        nowProvider: () => virtualNow,
+        sleepFn: async () => {},
+      });
+
+    // --- Cenário A: Instância 1 adquire lock, persiste `processing`, envia à Rede e CAI sem executar finally ---
+    const idemInst1 = makeIdem();
+    const crashedLock = await idemInst1.acquireOrderLock(101, 'production');
+    assert.ok(crashedLock);
+    await idemInst1.markAttemptProcessing({
+      orderId: 101,
+      amount: 497,
+      lock: crashedLock,
+      redeEnvironment: 'production',
+    });
+
+    // Lock expira após 22s (instância 1 caiu / ou está travada)
+    virtualNow += 22_000;
+
+    // Instância 2 chega após expiração do lock e consulta Rede -> Rede já aprovou -> BLOQUEIA sem cobrar!
+    redeLookupMode = 'approved';
+    const { client: sbA } = createMockSupabase();
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => sbA, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: makeIdem(),
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 409);
+        assert.equal(body.code, 'PAYMENT_RECONCILIATION_REQUIRED');
+        assert.equal(body.transaction_id, 'TID-CRASH-APPROVED');
+        assert.equal(redePostCalls, 0);
+      }
+    );
+
+    // --- Cenário B: Queda/expiração com resposta 78 IMEDIATA dentro da janela de 30s -> NÃO libera ainda! ---
+    const lock102 = await idemInst1.acquireOrderLock(102, 'production');
+    assert.ok(lock102);
+    await idemInst1.markAttemptProcessing({
+      orderId: 102,
+      amount: 497,
+      lock: lock102,
+      redeEnvironment: 'production',
+    });
+
+    // Avança 22s: lock expirou (>20s), mas ainda dentro da janela de propagação (30s)
+    virtualNow += 22_000;
+    redeLookupMode = 'not-found';
+    lookupCalls = 0;
+
+    const { client: sbB } = createMockSupabase({
+      order: {
+        id: 102,
+        user_id: 42,
+        status: 'pending',
+        total_amount: 497,
+        installments_chosen: 1,
+        max_installments_snapshot: 12,
+        access_conditions_snapshot: { allow_cash_payment: true, accepted_payment_methods: ['credit_card'] },
+        coupon_code: null,
+      },
+    });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => sbB, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: makeIdem(),
+          })
+        );
+      },
+      async baseUrl => {
+        // 1ª tentativa após lock expirar mas ainda em t=22s (< 30s): BLOQUEADA mesmo com 3 consultas 78!
+        const resEarly = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 102, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const bodyEarly = await resEarly.json();
+        assert.equal(resEarly.status, 409);
+        assert.equal(bodyEarly.code, 'PAYMENT_STATUS_UNKNOWN_RETRY_BLOCKED');
+        assert.equal(lookupCalls, 3);
+        assert.equal(redePostCalls, 0);
+        assert.ok(bodyEarly.retry_after_ms > 0);
+
+        // 2ª tentativa após decorrer janela completa (> 30s) + 3 consultas 78 consecutivas: AGORA libera com segurança!
+        virtualNow += 15_000; // total 37s desde startedAt
+        lookupCalls = 0;
+        const resAfterGrace = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 102, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const bodyAfterGrace = await resAfterGrace.json();
+        assert.equal(resAfterGrace.status, 200);
+        assert.equal(bodyAfterGrace.status, 'paid');
+        assert.equal(lookupCalls, 3);
+        assert.equal(redePostCalls, 1);
+      }
+    );
+  });
+
+  it('24. Timeout pós-envio detecta transação disponibilizada com atraso na 2ª consulta controlada e impede cobrança dupla', async () => {
+    const sharedRedis = new InMemoryRedisExecutor();
+    let postCalls = 0;
+    let getByRefCalls = 0;
+
+    const redeService = new RedePaymentService({
+      timeoutMs: 35,
+      fetchFn: (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return Promise.resolve(jsonResponse({ access_token: 'tok-delay', expires_in: 1440 }));
+        }
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          postCalls++;
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const e = new Error('aborted');
+              e.name = 'AbortError';
+              reject(e);
+            });
+          });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions?reference=ORD-101')) {
+          getByRefCalls++;
+          // Simula atraso de indexação na Rede: 1ª consulta retorna 78, 2ª consulta retorna Approved!
+          if (getByRefCalls === 1) {
+            return Promise.resolve(jsonResponse({ returnCode: '78', returnMessage: 'Not indexed yet.' }, 404));
+          }
+          return Promise.resolve(
+            jsonResponse({
+              authorization: {
+                tid: 'TID-DELAYED-INDEX',
+                status: 'Approved',
+                returnCode: '00',
+                amount: 49700,
+              },
+            })
+          );
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'secret',
+      }),
+    });
+
+    const { client: mockSb } = createMockSupabase();
+    const idem = new PaymentIdempotencyService({
+      executor: sharedRedis,
+      maxLookupAttempts: 3,
+      lookupIntervalMs: 5,
+      unknownRetryGraceMs: 0, // mesmo sem grace, o polling repetido captura o atraso de indexação!
+    });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: idem,
+          })
+        );
+      },
+      async baseUrl => {
+        const r1 = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        assert.equal(r1.status, 504);
+        assert.equal(postCalls, 1);
+
+        const r2 = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const b2 = await r2.json();
+        assert.equal(r2.status, 409);
+        assert.equal(b2.code, 'PAYMENT_RECONCILIATION_REQUIRED');
+        assert.equal(b2.transaction_id, 'TID-DELAYED-INDEX');
+        assert.equal(getByRefCalls, 2);
+        assert.equal(postCalls, 1); // NENHUMA segunda cobrança!
+      }
+    );
+  });
+
+  it('25. Redis não configurado ou indisponível em produção/Vercel bloqueia com HTTP 503 IDEMPOTENCY_STORE_UNAVAILABLE (zero fallback em memória)', async () => {
+    let redeCalls = 0;
+    const prodRede = new RedePaymentService({
+      fetchFn: async () => {
+        redeCalls++;
+        return jsonResponse({ access_token: 'should-never-call', expires_in: 1440 });
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'secret',
+      }),
+    });
+
+    const { client: mockSb } = createMockSupabase();
+
+    // Caso A: Produção sem UPSTASH_REDIS_REST_URL / TOKEN -> 503
+    const unconfiguredIdem = new PaymentIdempotencyService({
+      envProvider: () => ({ REDE_ENVIRONMENT: 'production' }),
+    });
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: prodRede,
+            idempotencyService: unconfiguredIdem,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 503);
+        assert.equal(body.code, 'IDEMPOTENCY_STORE_UNAVAILABLE');
+        assert.equal(redeCalls, 0);
+      }
+    );
+
+    // Caso B: Upstash Redis configurado mas conexão cai / retorna HTTP 500 -> 503
+    const brokenRedisIdem = new PaymentIdempotencyService({
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        UPSTASH_REDIS_REST_URL: 'https://redis.upstash.test',
+        UPSTASH_REDIS_REST_TOKEN: 'super-secret-upstash-token',
+      }),
+      fetchFn: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: prodRede,
+            idempotencyService: brokenRedisIdem,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 503);
+        assert.equal(body.code, 'IDEMPOTENCY_STORE_UNAVAILABLE');
+        assert.equal(JSON.stringify(body).includes('super-secret-upstash-token'), false);
+        assert.equal(redeCalls, 0);
+      }
+    );
+
+    // Caso C: Redis fica indisponível no meio do checkout (executor simulado) -> 503
+    const flappingRedis = new InMemoryRedisExecutor();
+    flappingRedis.setUnavailable('Redis em manutenção');
+    const flappingIdem = new PaymentIdempotencyService({ executor: flappingRedis });
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: prodRede,
+            idempotencyService: flappingIdem,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 503);
+        assert.equal(body.code, 'IDEMPOTENCY_STORE_UNAVAILABLE');
+        assert.equal(redeCalls, 0);
+      }
+    );
+  });
+
+  it('26. Recuperação após cold start: nova instância sem estado em memória recupera estado do Redis e impede cobrança duplicada', async () => {
+    const sharedRedis = new InMemoryRedisExecutor();
+    const { client: sharedSb } = createMockSupabase();
+    let redePostCalls = 0;
+
+    const makeRede = (shouldTimeout: boolean) =>
+      new RedePaymentService({
+        timeoutMs: 35,
+        fetchFn: (input, init) => {
+          const url = String(input);
+          const method = init?.method || 'GET';
+          if (url.endsWith('/oauth2/token')) {
+            return Promise.resolve(jsonResponse({ access_token: 'tok-cold', expires_in: 1440 }));
+          }
+          if (method === 'POST' && url.endsWith('/v2/transactions')) {
+            redePostCalls++;
+            if (shouldTimeout) {
+              return new Promise<Response>((_r, reject) => {
+                init?.signal?.addEventListener('abort', () => {
+                  const e = new Error('aborted');
+                  e.name = 'AbortError';
+                  reject(e);
+                });
+              });
+            }
+            return Promise.resolve(jsonResponse({ tid: 'TID-COLD-SHOULD-NOT-RUN', returnCode: '00' }));
+          }
+          if (method === 'GET' && url.includes('/v2/transactions?reference=ORD-101')) {
+            return Promise.resolve(
+              jsonResponse({
+                authorization: { tid: 'TID-COLD-APPROVED', status: 'Approved', returnCode: '00', amount: 49700 },
+              })
+            );
+          }
+          return Promise.resolve(jsonResponse({}, 404));
+        },
+        envProvider: () => ({
+          REDE_ENVIRONMENT: 'production',
+          REDE_MERCHANT_ID: '37451853',
+          REDE_CLIENT_ID: '37451853',
+          REDE_CLIENT_SECRET: 'secret',
+        }),
+      });
+
+    // Instância 1 sofre timeout e é encerrada completamente (destruída)
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => sharedSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: makeRede(true),
+            idempotencyService: new PaymentIdempotencyService({ executor: sharedRedis, lookupIntervalMs: 5 }),
+          })
+        );
+      },
+      async baseUrl => {
+        const res1 = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        assert.equal(res1.status, 504);
+      }
+    );
+
+    // Cold Start: Instância 2 completamente nova (memória vazia) sobe conectada ao mesmo Redis
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => sharedSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: makeRede(false),
+            idempotencyService: new PaymentIdempotencyService({ executor: sharedRedis, lookupIntervalMs: 5 }),
+          })
+        );
+      },
+      async baseUrl => {
+        const res2 = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body2 = await res2.json();
+        assert.equal(res2.status, 409);
+        assert.equal(body2.code, 'PAYMENT_RECONCILIATION_REQUIRED');
+        assert.equal(body2.transaction_id, 'TID-COLD-APPROVED');
+        assert.equal(redePostCalls, 1);
+      }
+    );
+  });
+
+  it('27. Tentativa de pagamento após estorno: bloqueia pedido com status refunded e valida estado real na Rede após reversão automática', async () => {
+    const sharedRedis = new InMemoryRedisExecutor();
+    let redePostCalls = 0;
+    let lookupStatusAfterReverse: 'Approved' | 'Refunded' = 'Approved';
+
+    const redeService = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-post-ref', expires_in: 1440 });
+        }
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          redePostCalls++;
+          return jsonResponse({
+            tid: `TID-POST-REF-${redePostCalls}`,
+            returnCode: '00',
+            returnMessage: 'Success.',
+            amount: 49700,
+          });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions/TID-POST-REF-1')) {
+          return jsonResponse({
+            authorization: { tid: 'TID-POST-REF-1', status: 'Approved', returnCode: '00', amount: 49700 },
+          });
+        }
+        if (method === 'POST' && url.includes('/v2/transactions/TID-POST-REF-1/refunds')) {
+          return jsonResponse({ tid: 'TID-POST-REF-1', refundId: 'REF-1', returnCode: '359', returnMessage: 'Refunded.' });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions?reference=ORD-101')) {
+          return jsonResponse({
+            authorization: {
+              tid: 'TID-POST-REF-1',
+              status: lookupStatusAfterReverse,
+              returnCode: '00',
+              amount: 49700,
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'production',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'secret',
+      }),
+    });
+
+    // Subcaso A: Pedido já marcado como `refunded` no banco -> bloqueia com 400 ORDER_NOT_PAYABLE, 0 chamadas Rede
+    const { client: refundedDb } = createMockSupabase({
+      order: {
+        id: 205,
+        user_id: 42,
+        status: 'refunded',
+        total_amount: 497,
+        installments_chosen: 1,
+        max_installments_snapshot: 12,
+        access_conditions_snapshot: { allow_cash_payment: true, accepted_payment_methods: ['credit_card'] },
+        coupon_code: null,
+      },
+    });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => refundedDb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: new PaymentIdempotencyService({ executor: sharedRedis }),
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 205, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 400);
+        assert.equal(body.code, 'ORDER_NOT_PAYABLE');
+        assert.equal(redePostCalls, 0);
+      }
+    );
+
+    // Subcaso B: Pedido pendente após estorno automático (estado `reversed` no Redis)
+    const { client: pendingDb, state: pendingState } = createMockSupabase({
+      confirmRpcError: { message: 'temporary rpc failure' },
+    });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => pendingDb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: new PaymentIdempotencyService({ executor: sharedRedis }),
+          })
+        );
+      },
+      async baseUrl => {
+        // 1) RPC falha -> estorno automático 359 -> Redis grava estado `reversed`
+        const r1 = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        assert.equal(r1.status, 502);
+        const att = await new PaymentIdempotencyService({ executor: sharedRedis }).getAttempt(101, 'production');
+        assert.equal(att?.status, 'reversed');
+        assert.equal(redePostCalls, 1);
+
+        // 2) Se Rede ainda exibir Approved ao consultar -> bloqueia para evitar dupla cobrança!
+        lookupStatusAfterReverse = 'Approved';
+        const rBlocked = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const bBlocked = await rBlocked.json();
+        assert.equal(rBlocked.status, 409);
+        assert.equal(bBlocked.code, 'PAYMENT_RECONCILIATION_REQUIRED');
+        assert.equal(redePostCalls, 1);
+
+        // 3) Quando estado está `reversed` e Rede confirma `Refunded` -> nova tentativa é permitida com segurança
+        await new PaymentIdempotencyService({ executor: sharedRedis }).updateAttemptStatus({
+          attempt: att!,
+          status: 'reversed',
+          redeEnvironment: 'production',
+        });
+        pendingState.confirmRpcError = null;
+        lookupStatusAfterReverse = 'Refunded';
+        const rOk = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const bOk = await rOk.json();
+        assert.equal(rOk.status, 200);
+        assert.equal(bOk.status, 'paid');
+        assert.equal(redePostCalls, 2);
+      }
+    );
+  });
+
+  it('28. UpstashRedisRestClient envia formato REST oficial com Bearer token e falha com IdempotencyStoreUnavailableError sem vazar credenciais', async () => {
+    const calls: Array<{ url: string; headers: Record<string, string>; body: string }> = [];
+    const client = new UpstashRedisRestClient({
+      url: 'https://my-upstash.upstash.io/',
+      token: 'upstash-token-secret-xyz',
+      fetchFn: async (input, init) => {
+        calls.push({
+          url: String(input),
+          headers: (init?.headers || {}) as Record<string, string>,
+          body: String(init?.body || ''),
+        });
+        return jsonResponse({ result: 'OK' });
+      },
+    });
+
+    const result = await client.execute<string>(['SET', 'pay:lock:order:999', 'tok-1', 'NX', 'PX', 20000]);
+    assert.equal(result, 'OK');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://my-upstash.upstash.io');
+    assert.equal(calls[0].headers.Authorization, 'Bearer upstash-token-secret-xyz');
+    assert.deepEqual(JSON.parse(calls[0].body), ['SET', 'pay:lock:order:999', 'tok-1', 'NX', 'PX', 20000]);
+
+    const failingClient = new UpstashRedisRestClient({
+      url: 'https://my-upstash.upstash.io',
+      token: 'upstash-token-secret-xyz',
+      fetchFn: async () => jsonResponse({ error: 'ERR unauthorized' }, 401),
+    });
+
+    await assert.rejects(
+      () => failingClient.execute(['GET', 'pay:lock:order:999']),
+      (err: any) =>
+        err instanceof IdempotencyStoreUnavailableError &&
+        err.httpStatus === 503 &&
+        !String(err.message).includes('upstash-token-secret-xyz')
+    );
+  });
+});
+
+describe('Fase 1.3 — Auditoria de atomicidade Lua, heartbeat, event loop, Sandbox em Production e segurança pré-lançamento', () => {
+  it('29. Perda do lock entre verificação (gate) e gravação atômica de processing bloqueia com 409 e envia 0 cobranças à Rede', async () => {
+    let injectedSteal = false;
+    const sharedRedis = new InMemoryRedisExecutor();
+    sharedRedis.setBeforeCommandHook(async command => {
+      // Exatamente no instante anterior à execução do script Lua PF_LUA_BEGIN_PROCESSING,
+      // simula outra instância assumindo o lock no Redis após expiração remota.
+      if (
+        !injectedSteal &&
+        command[0] === 'EVAL' &&
+        String(command[1] || '').includes('PF_LUA_BEGIN_PROCESSING')
+      ) {
+        injectedSteal = true;
+        sharedRedis.setBeforeCommandHook(null);
+        await sharedRedis.execute(['SET', 'pay:lock:order:101', 'other-instance-owner', 'PX', 20000]);
+      }
+    });
+
+    let redePostCalls = 0;
+    const redeService = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-steal', expires_in: 1440 });
+        }
+        if (init?.method === 'POST' && url.endsWith('/v2/transactions')) {
+          redePostCalls++;
+          return jsonResponse({ tid: 'TID-SHOULD-NOT-CHARGE', returnCode: '00' });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'sandbox',
+        VERCEL_ENV: 'production',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sandbox-secret',
+      }),
+    });
+
+    const { client: mockSb } = createMockSupabase();
+    const idem = new PaymentIdempotencyService({ executor: sharedRedis, renewIntervalMs: 0 });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: idem,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 409);
+        assert.equal(body.code, 'PAYMENT_IN_PROGRESS');
+        assert.equal(redePostCalls, 0);
+
+        // Confirma que o estado processing NÃO foi gravado e o lock da outra instância permaneceu intacto
+        const attempt = await idem.getAttempt(101, 'sandbox');
+        assert.equal(attempt, null);
+        const lockVal = await sharedRedis.execute<string | null>(['GET', 'pay:lock:order:101']);
+        assert.equal(lockVal, 'other-instance-owner');
+      }
+    );
+  });
+
+  it('30. Duas instâncias tentando gravar processing simultaneamente via script Lua atômico: apenas 1 vence e a outra é bloqueada', async () => {
+    const sharedRedis = new InMemoryRedisExecutor();
+    const idemA = new PaymentIdempotencyService({ executor: sharedRedis, renewIntervalMs: 0 });
+    const idemB = new PaymentIdempotencyService({ executor: sharedRedis, renewIntervalMs: 0 });
+
+    const lockA = await idemA.acquireOrderLock(701, 'production');
+    assert.ok(lockA);
+
+    // Simula instância B com handle stale/fictício tentando disputar beginAttemptProcessingAtomically em paralelo
+    const fakeStaleLockB = {
+      ...lockA,
+      ownerToken: 'stale-owner-b',
+      isLost: () => false,
+      hasLeaseExpiredLocally: () => false,
+      markLost: () => {},
+    };
+
+    const [resA, resB] = await Promise.all([
+      idemA.beginAttemptProcessingAtomically({
+        orderId: 701,
+        amount: 497,
+        lock: lockA,
+        redeEnvironment: 'production',
+      }),
+      idemB.beginAttemptProcessingAtomically({
+        orderId: 701,
+        amount: 497,
+        lock: fakeStaleLockB,
+        redeEnvironment: 'production',
+      }),
+    ]);
+
+    assert.equal(resA.ok, true);
+    assert.equal(resA.attempt?.status, 'processing');
+    assert.equal(resA.attempt?.reference, 'ORD-701');
+    assert.equal(resB.ok, false);
+    assert.equal(resB.reason, 'lock_lost');
+
+    // Mesmo que a própria detentora do lock tente gravar processing novamente enquanto já está `processing`, o Lua bloqueia!
+    const resSecond = await idemA.beginAttemptProcessingAtomically({
+      orderId: 701,
+      amount: 497,
+      lock: lockA,
+      redeEnvironment: 'production',
+    });
+    assert.equal(resSecond.ok, false);
+    assert.equal(resSecond.reason, 'attempt_blocked');
+    assert.equal(resSecond.blockingStatus, 'processing');
+  });
+
+  it('31. Instância antiga tentando sobrescrever estado novo é rejeitada atomicamente (stale_attempt e terminal_state_protected)', async () => {
+    let virtualNow = 1_700_000_000_000;
+    const sharedRedis = new InMemoryRedisExecutor({ nowProvider: () => virtualNow });
+    const idem = new PaymentIdempotencyService({
+      executor: sharedRedis,
+      leaseMs: 20_000,
+      renewIntervalMs: 0,
+      nowProvider: () => virtualNow,
+    });
+
+    // Tentativa 1 (Instância A) grava processing e é negada
+    const lockA = await idem.acquireOrderLock(702, 'production');
+    assert.ok(lockA);
+    const beginA = await idem.beginAttemptProcessingAtomically({
+      orderId: 702,
+      amount: 497,
+      lock: lockA,
+      redeEnvironment: 'production',
+    });
+    assert.equal(beginA.ok, true);
+    const attemptA = beginA.attempt!;
+    const deniedA = await idem.updateAttemptStatus({
+      attempt: attemptA,
+      status: 'denied',
+      redeEnvironment: 'production',
+      returnCode: '51',
+    });
+    assert.equal(deniedA.updated, true);
+    await lockA.release();
+
+    // Tentativa 2 (Instância B) inicia nova tentativa (version 2) e aprova
+    const lockB = await idem.acquireOrderLock(702, 'production');
+    assert.ok(lockB);
+    const beginB = await idem.beginAttemptProcessingAtomically({
+      orderId: 702,
+      amount: 497,
+      lock: lockB,
+      redeEnvironment: 'production',
+      expectedPrevAttemptId: attemptA.attemptId,
+      previousVersion: attemptA.version,
+    });
+    assert.equal(beginB.ok, true);
+    const attemptB = beginB.attempt!;
+    assert.equal(attemptB.version, 2);
+
+    const approvedB = await idem.updateAttemptStatus({
+      attempt: attemptB,
+      status: 'approved',
+      redeEnvironment: 'production',
+      transactionId: 'TID-NEW-APPROVED',
+      gatewayStatus: 'Approved',
+      returnCode: '00',
+    });
+    assert.equal(approvedB.updated, true);
+
+    // Instância A antiga acorda atrasada e tenta sobrescrever com `timeout_unknown` -> REJEITADA!
+    const staleWrite = await idem.updateAttemptStatus({
+      attempt: attemptA,
+      status: 'timeout_unknown',
+      redeEnvironment: 'production',
+      returnMessage: 'late stale timeout',
+    });
+    assert.equal(staleWrite.updated, false);
+    assert.equal(staleWrite.reason, 'stale_attempt');
+
+    // Tentativa de rebaixar estado terminal `approved` mesmo com mesmo attemptId -> REJEITADA!
+    const downgradeAttempt = await idem.updateAttemptStatus({
+      attempt: approvedB.record,
+      status: 'denied',
+      redeEnvironment: 'production',
+    });
+    assert.equal(downgradeAttempt.updated, false);
+    assert.equal(downgradeAttempt.reason, 'terminal_state_protected');
+
+    // Confirma que o estado `approved` da Instância B permanece intacto no Redis
+    const current = await idem.getAttempt(702, 'production');
+    assert.equal(current?.attemptId, attemptB.attemptId);
+    assert.equal(current?.status, 'approved');
+    assert.equal(current?.transactionId, 'TID-NEW-APPROVED');
+  });
+
+  it('32. Falha no heartbeat registra falhas consecutivas e marca lock como perdido quando o lease expira sem renovação', async () => {
+    let virtualNow = 1_700_000_000_000;
+    const sharedRedis = new InMemoryRedisExecutor({ nowProvider: () => virtualNow });
+    const heartbeatFailures: Array<{ consecutiveFailures: number; error: string }> = [];
+    const lostReasons: string[] = [];
+
+    const idem = new PaymentIdempotencyService({
+      executor: sharedRedis,
+      leaseMs: 20_000,
+      renewIntervalMs: 0,
+      nowProvider: () => virtualNow,
+      onHeartbeatFailure: info => heartbeatFailures.push(info),
+      onLockLost: info => lostReasons.push(info.reason),
+    });
+
+    const lock = await idem.acquireOrderLock(703, 'production');
+    assert.ok(lock);
+
+    // Simula falha transitória do Redis durante heartbeat (t = +6s, ainda dentro do lease)
+    virtualNow += 6_000;
+    sharedRedis.setUnavailable('Upstash timeout temporário');
+    const r1 = await lock.renewOnce();
+    assert.equal(r1, false);
+    assert.equal(lock.isLost(), false);
+    assert.equal(lock.getHealth().consecutiveRenewFailures, 1);
+    assert.equal(heartbeatFailures.length, 1);
+
+    // Redis se recupera em t = +12s -> heartbeat renova com sucesso e zera falhas
+    virtualNow += 6_000;
+    sharedRedis.setUnavailable(null);
+    const r2 = await lock.renewOnce();
+    assert.equal(r2, true);
+    assert.equal(lock.getHealth().consecutiveRenewFailures, 0);
+    assert.equal(lock.getHealth().leaseExpiresAtMs, virtualNow + 20_000);
+
+    // Redis cai novamente e o tempo ultrapassa a validade do lease -> marca lock como perdido
+    sharedRedis.setUnavailable('Upstash fora do ar');
+    virtualNow += 21_000;
+    const r3 = await lock.renewOnce();
+    assert.equal(r3, false);
+    assert.equal(lock.isLost(), true);
+    assert.ok(lostReasons.includes('lease_expired_event_loop_pause'));
+  });
+
+  it('33. Event loop pausado além do TTL invalida posse localmente e bloqueia gravação de processing sem chamar a Rede', async () => {
+    let virtualNow = 1_700_000_000_000;
+    const sharedRedis = new InMemoryRedisExecutor({ nowProvider: () => virtualNow });
+    const idem = new PaymentIdempotencyService({
+      executor: sharedRedis,
+      leaseMs: 20_000,
+      renewIntervalMs: 0,
+      nowProvider: () => virtualNow,
+    });
+
+    const lock = await idem.acquireOrderLock(704, 'production');
+    assert.ok(lock);
+    assert.equal(lock.hasLeaseExpiredLocally(), false);
+
+    // Simula pausa severa do event loop (GC / freeze de 25s > leaseMs 20s)
+    virtualNow += 25_000;
+
+    assert.equal(lock.hasLeaseExpiredLocally(), true);
+    assert.equal(await lock.verifyOwnership(), false);
+    assert.equal(lock.isLost(), true);
+
+    const beginRes = await idem.beginAttemptProcessingAtomically({
+      orderId: 704,
+      amount: 497,
+      lock,
+      redeEnvironment: 'production',
+    });
+    assert.equal(beginRes.ok, false);
+    assert.equal(beginRes.reason, 'lock_lost');
+    assert.equal(await idem.getAttempt(704, 'production'), null);
+  });
+
+  it('34. Redis indisponível em Vercel Production (mesmo com REDE_ENVIRONMENT=sandbox) bloqueia com HTTP 503 sem fallback em memória', async () => {
+    let redeCalls = 0;
+    const sandboxOnVercelProd = new RedePaymentService({
+      fetchFn: async () => {
+        redeCalls++;
+        return jsonResponse({ access_token: 'never-called', expires_in: 1440 });
+      },
+      envProvider: () => ({
+        VERCEL: '1',
+        VERCEL_ENV: 'production',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sandbox-secret',
+      }),
+    });
+
+    const { client: mockSb } = createMockSupabase();
+
+    // Sem UPSTASH_REDIS_REST_URL / TOKEN em Vercel Production + Sandbox Rede -> fail-closed 503
+    const strictIdem = new PaymentIdempotencyService({
+      envProvider: () => ({
+        VERCEL: '1',
+        VERCEL_ENV: 'production',
+        REDE_ENVIRONMENT: 'sandbox',
+      }),
+    });
+
+    assert.equal(strictIdem.isStrictDistributedRequired('sandbox'), true);
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: sandboxOnVercelProd,
+            idempotencyService: strictIdem,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const body = await res.json();
+        assert.equal(res.status, 503);
+        assert.equal(body.code, 'IDEMPOTENCY_STORE_UNAVAILABLE');
+        assert.equal(redeCalls, 0);
+      }
+    );
+  });
+
+  it('35. Timeout da Rede seguido de consultas inconclusivas (78 na 1ª e erro 503 na 2ª) mantém bloqueio 409 sem cobrança duplicada', async () => {
+    const sharedRedis = new InMemoryRedisExecutor();
+    let postCalls = 0;
+    let lookupCalls = 0;
+
+    const redeService = new RedePaymentService({
+      timeoutMs: 35,
+      fetchFn: (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return Promise.resolve(jsonResponse({ access_token: 'tok-inc', expires_in: 1440 }));
+        }
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          postCalls++;
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const e = new Error('aborted');
+              e.name = 'AbortError';
+              reject(e);
+            });
+          });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions?reference=ORD-101')) {
+          lookupCalls++;
+          if (lookupCalls === 1) {
+            return Promise.resolve(jsonResponse({ returnCode: '78', returnMessage: 'Not found yet.' }, 404));
+          }
+          return Promise.resolve(jsonResponse({ returnMessage: 'Upstream gateway error' }, 503));
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      },
+      envProvider: () => ({
+        VERCEL_ENV: 'production',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sandbox-secret',
+      }),
+    });
+
+    const { client: mockSb } = createMockSupabase();
+    const idem = new PaymentIdempotencyService({
+      executor: sharedRedis,
+      maxLookupAttempts: 3,
+      lookupIntervalMs: 5,
+      unknownRetryGraceMs: 0,
+    });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: idem,
+          })
+        );
+      },
+      async baseUrl => {
+        const r1 = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        assert.equal(r1.status, 504);
+        assert.equal(postCalls, 1);
+
+        const r2 = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const b2 = await r2.json();
+        assert.equal(r2.status, 409);
+        assert.equal(b2.code, 'PAYMENT_STATUS_UNKNOWN_RETRY_BLOCKED');
+        assert.equal(lookupCalls, 2);
+        assert.equal(postCalls, 1);
+      }
+    );
+  });
+
+  it('36. Resposta 78 imediata seguida de transação Approved (com janela de propagação ativa) encaminha para conciliação e impede duplicidade', async () => {
+    let virtualNow = 1_700_000_000_000;
+    const sharedRedis = new InMemoryRedisExecutor({ nowProvider: () => virtualNow });
+    let postCalls = 0;
+    let lookupCalls = 0;
+    let lookupPhase: 'early-78' | 'now-approved' = 'early-78';
+
+    const redeService = new RedePaymentService({
+      timeoutMs: 35,
+      fetchFn: (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return Promise.resolve(jsonResponse({ access_token: 'tok-78-app', expires_in: 1440 }));
+        }
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          postCalls++;
+          return new Promise<Response>((_r, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const e = new Error('aborted');
+              e.name = 'AbortError';
+              reject(e);
+            });
+          });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions?reference=ORD-101')) {
+          lookupCalls++;
+          if (lookupPhase === 'early-78') {
+            return Promise.resolve(jsonResponse({ returnCode: '78', returnMessage: 'Not indexed yet.' }, 404));
+          }
+          return Promise.resolve(
+            jsonResponse({
+              authorization: { tid: 'TID-78-THEN-APPROVED', status: 'Approved', returnCode: '00', amount: 49700 },
+            })
+          );
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      },
+      envProvider: () => ({
+        VERCEL_ENV: 'production',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sandbox-secret',
+      }),
+    });
+
+    const { client: mockSb } = createMockSupabase();
+    const idem = new PaymentIdempotencyService({
+      executor: sharedRedis,
+      maxLookupAttempts: 2,
+      lookupIntervalMs: 0,
+      unknownRetryGraceMs: 30_000,
+      nowProvider: () => virtualNow,
+      sleepFn: async () => {},
+    });
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService,
+            idempotencyService: idem,
+          })
+        );
+      },
+      async baseUrl => {
+        // 1) Timeout pós-envio
+        const r1 = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        assert.equal(r1.status, 504);
+
+        // 2) 10s depois: Rede ainda retorna 78 -> janela de 30s bloqueia nova cobrança!
+        virtualNow += 10_000;
+        const r2 = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const b2 = await r2.json();
+        assert.equal(r2.status, 409);
+        assert.equal(b2.code, 'PAYMENT_STATUS_UNKNOWN_RETRY_BLOCKED');
+        assert.equal(postCalls, 1);
+
+        // 3) 25s depois (total 35s): Rede agora retorna Approved -> captura e move para conciliação!
+        virtualNow += 25_000;
+        lookupPhase = 'now-approved';
+        const r3 = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const b3 = await r3.json();
+        assert.equal(r3.status, 409);
+        assert.equal(b3.code, 'PAYMENT_RECONCILIATION_REQUIRED');
+        assert.equal(b3.transaction_id, 'TID-78-THEN-APPROVED');
+        assert.equal(postCalls, 1);
+        assert.ok(lookupCalls >= 3);
+      }
+    );
+  });
+
+  it('37. PIX permanece definitivamente bloqueado em Vercel Production mesmo quando REDE_ENVIRONMENT=sandbox (homologação)', async () => {
+    const vercelProdSandboxRede = new RedePaymentService({
+      fetchFn: async () => jsonResponse({ access_token: 'tok-sbx', expires_in: 1440 }),
+      envProvider: () => ({
+        VERCEL: '1',
+        VERCEL_ENV: 'production',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sandbox-secret',
+      }),
+    });
+
+    assert.equal(vercelProdSandboxRede.isPixEnabled(), false);
+    assert.equal(vercelProdSandboxRede.isSandboxPixConfirmationEnabled(), false);
+
+    const directPix = await vercelProdSandboxRede.processPixPayment({
+      orderId: 777,
+      amount: 199,
+      customer: { name: 'Ana', email: 'ana@example.com' },
+    });
+    assert.equal(directPix.success, false);
+    assert.equal(directPix.errorCode, 'PIX_UNAVAILABLE_IN_PRODUCTION');
+    assert.equal(directPix.pixQrCode, undefined);
+
+    const { client: mockSb, state } = createMockSupabase();
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: vercelProdSandboxRede,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const capRes = await fetch(`${baseUrl}/api/checkout/payment-capabilities`);
+        const caps = await capRes.json();
+        assert.equal(capRes.status, 200);
+        assert.equal(caps.environment, 'sandbox');
+        assert.equal(caps.deployment_environment, 'production');
+        assert.equal(caps.is_sandbox, true);
+        assert.equal(caps.financial_mode, 'sandbox_test');
+        assert.equal(caps.pix, false);
+        assert.equal(caps.pix_sandbox_confirmation, false);
+
+        const payPixRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'pix' }),
+        });
+        const payPixBody = await payPixRes.json();
+        assert.equal(payPixRes.status, 400);
+        assert.equal(payPixBody.code, 'PIX_UNAVAILABLE_IN_PRODUCTION');
+        assert.equal(state.paymentInserts.length, 0);
+
+        const confirmPixRes = await fetch(`${baseUrl}/api/checkout/orders/101/confirm-sandbox-pix`, {
+          method: 'POST',
+        });
+        const confirmPixBody = await confirmPixRes.json();
+        assert.equal(confirmPixRes.status, 403);
+        assert.equal(confirmPixBody.code, 'SANDBOX_PIX_DISABLED');
+      }
+    );
+  });
+
+  it('38. Credenciais Sandbox nunca liberam aprovação financeira de produção + rotas sem auth e modo homologação restrito bloqueiam acesso indevido', async () => {
+    const calledUrls: string[] = [];
+    const sandboxRede = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        calledUrls.push(url);
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-sbx-homolog', expires_in: 1440 });
+        }
+        if (init?.method === 'POST' && url.endsWith('/v2/transactions')) {
+          return jsonResponse({
+            tid: 'TID-SANDBOX-HOMOLOG-1',
+            returnCode: '00',
+            returnMessage: 'Success.',
+            amount: 49700,
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        VERCEL: '1',
+        VERCEL_ENV: 'production',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sandbox-secret',
+      }),
+    });
+
+    // 1) Serviço Rede em Sandbox aponta exclusivamente para endpoints Sandbox e falha em isLiveProductionFinancialApproval
+    const txRes = await sandboxRede.processCreditCardPayment({
+      orderId: 888,
+      amount: 497,
+      cardNumber: createValidCard().cardNumber,
+      cardHolderName: createValidCard().cardHolderName,
+      expirationMonth: createValidCard().expirationMonth,
+      expirationYear: createValidCard().expirationYear,
+      securityCode: createValidCard().securityCode,
+      customer: { name: 'Ana', email: 'ana@example.com' },
+    });
+    assert.equal(txRes.success, true);
+    assert.equal(txRes.environment, 'sandbox');
+    assert.equal(txRes.isSandbox, true);
+    assert.equal(txRes.financialMode, 'sandbox_test');
+    assert.equal(isLiveProductionFinancialApproval(txRes), false);
+    assert.ok(calledUrls.every(u => u.includes('sandbox')));
+    assert.equal(calledUrls.some(u => u.includes('api.userede.com.br')), false);
+
+    // 2) POST /api/checkout/pay em Sandbox marca explicitamente is_sandbox=true e live_production_settlement=false
+    const { client: mockSb, state } = createMockSupabase();
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: sandboxRede,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const payRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card', cardData: createValidCard() }),
+        });
+        const payBody = await payRes.json();
+        assert.equal(payRes.status, 200);
+        assert.equal(payBody.gateway_environment, 'sandbox');
+        assert.equal(payBody.is_sandbox, true);
+        assert.equal(payBody.financial_mode, 'sandbox_test');
+        assert.equal(payBody.live_production_settlement, false);
+        assert.ok(String(payBody.message).toLowerCase().includes('sandbox'));
+
+        const rpcPayload = state.confirmRpcCalls[0]?.p_payload;
+        assert.equal(rpcPayload?.gateway_response?.is_sandbox, true);
+        assert.equal(rpcPayload?.gateway_response?.financial_mode, 'sandbox_test');
+        assert.equal(rpcPayload?.gateway_response?.live_production_settlement, false);
+      }
+    );
+
+    // 3) Segurança pré-lançamento no app completo:
+    //    - GET /api/lessons/1/questions exige autenticação (não expõe dúvidas/nomes de alunas)
+    //    - /api/admin/overview e /api/checkout/pay bloqueiam sem autenticação (401)
+    //    - HOMOLOGATION_ACCESS_RESTRICTED=true restringe vitrine/catálogo público a contas autenticadas
+    const prevRestricted = process.env.HOMOLOGATION_ACCESS_RESTRICTED;
+    process.env.HOMOLOGATION_ACCESS_RESTRICTED = 'true';
+    try {
+      const fullApp = createApp({ getSupabaseFn: () => null, skipAutoInit: true });
+      const srv = http.createServer(fullApp);
+      await new Promise<void>(r => srv.listen(0, '127.0.0.1', r));
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const base = `http://127.0.0.1:${port}`;
+      try {
+        const qRes = await fetch(`${base}/api/lessons/1/questions`);
+        assert.equal(qRes.status, 401);
+
+        const adminRes = await fetch(`${base}/api/admin/overview`);
+        assert.equal(adminRes.status, 401);
+
+        const payUnauth = await fetch(`${base}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 101, paymentMethod: 'credit_card' }),
+        });
+        assert.equal(payUnauth.status, 401);
+
+        const catalogRes = await fetch(`${base}/api/products`);
+        const catalogBody = await catalogRes.json();
+        assert.equal(catalogRes.status, 401);
+        assert.equal(catalogBody.code, 'HOMOLOGATION_AUTH_REQUIRED');
+
+        const modeRes = await fetch(`${base}/api/platform/access-mode`);
+        const modeBody = await modeRes.json();
+        assert.equal(modeRes.status, 200);
+        assert.equal(modeBody.restricted, true);
+      } finally {
+        await new Promise<void>(r => srv.close(() => r()));
+      }
+    } finally {
+      if (prevRestricted === undefined) {
+        delete process.env.HOMOLOGATION_ACCESS_RESTRICTED;
+      } else {
+        process.env.HOMOLOGATION_ACCESS_RESTRICTED = prevRestricted;
+      }
+    }
+  });
+});
+
+describe('Fase 1.5 — Bloqueio definitivo do PIX simulado e diagnóstico real do Upstash', () => {
+  it('39. PIX permanece bloqueado em TODOS os ambientes (Production, Preview e Development) no backend e no frontend', async () => {
+    const environments: Array<{ label: string; env: Record<string, string | undefined> }> = [
+      {
+        label: 'development + sandbox',
+        env: { NODE_ENV: 'development', REDE_ENVIRONMENT: 'sandbox' },
+      },
+      {
+        label: 'preview + sandbox',
+        env: { VERCEL: '1', VERCEL_ENV: 'preview', REDE_ENVIRONMENT: 'sandbox' },
+      },
+      {
+        label: 'production + sandbox',
+        env: { VERCEL: '1', VERCEL_ENV: 'production', REDE_ENVIRONMENT: 'sandbox' },
+      },
+      {
+        label: 'production + production',
+        env: { VERCEL: '1', VERCEL_ENV: 'production', REDE_ENVIRONMENT: 'production' },
+      },
+    ];
+
+    for (const scenario of environments) {
+      const svc = new RedePaymentService({
+        fetchFn: async () => jsonResponse({ access_token: 'tok-x', expires_in: 1440 }),
+        envProvider: () => ({
+          ...scenario.env,
+          REDE_MERCHANT_ID: '37451853',
+          REDE_CLIENT_ID: '37451853',
+          REDE_CLIENT_SECRET: 'secret-test',
+        }),
+      });
+
+      assert.equal(svc.isPixEnabled(), false, `isPixEnabled deve ser false em ${scenario.label}`);
+      assert.equal(
+        svc.isSandboxPixConfirmationEnabled(),
+        false,
+        `isSandboxPixConfirmationEnabled deve ser false em ${scenario.label}`
+      );
+
+      const caps = svc.getPaymentCapabilities();
+      assert.equal(caps.pix, false, `capabilities.pix deve ser false em ${scenario.label}`);
+      assert.equal(
+        caps.pix_sandbox_confirmation,
+        false,
+        `capabilities.pix_sandbox_confirmation deve ser false em ${scenario.label}`
+      );
+      assert.equal(caps.credit_card, true);
+      assert.ok(caps.pix_unavailable_reason);
+
+      const filtered = filterEnabledPaymentMethods(['credit_card', 'pix'], {
+        provider: caps.provider,
+        credit_card: caps.credit_card,
+        pix: caps.pix,
+        pix_sandbox_confirmation: caps.pix_sandbox_confirmation,
+        environment: caps.environment,
+        pix_unavailable_reason: caps.pix_unavailable_reason,
+      });
+      assert.deepEqual(filtered, ['credit_card']);
+
+      const pixRes = await svc.processPixPayment({
+        orderId: 505,
+        amount: 299,
+        customer: { name: 'Aluna Teste', email: 'aluna@example.com' },
+      });
+      assert.equal(pixRes.success, false, `processPixPayment deve falhar em ${scenario.label}`);
+      assert.equal(pixRes.status, 'Error');
+      assert.equal(pixRes.errorCode, 'PIX_UNAVAILABLE_IN_PRODUCTION');
+      assert.equal(pixRes.requestSent, false);
+      assert.equal(pixRes.pixQrCode, undefined);
+      assert.equal(pixRes.pixQrCodeText, undefined);
+
+      const { client: mockSb, state } = createMockSupabase();
+      await withTestServer(
+        app => {
+          app.use(
+            '/api',
+            createCommercialRouter(() => mockSb, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+              redeService: svc,
+              idempotencyService: createTestIdempotency().service,
+            })
+          );
+        },
+        async baseUrl => {
+          const capRes = await fetch(`${baseUrl}/api/checkout/payment-capabilities`);
+          const capBody = await capRes.json();
+          assert.equal(capRes.status, 200);
+          assert.equal(capBody.pix, false);
+          assert.equal(capBody.pix_sandbox_confirmation, false);
+
+          const createRes = await fetch(`${baseUrl}/api/checkout/create-order`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ offerId: 1, paymentMethod: 'pix' }),
+          });
+          const createBody = await createRes.json();
+          assert.equal(createRes.status, 400);
+          assert.equal(createBody.code, 'PIX_UNAVAILABLE_IN_PRODUCTION');
+
+          const payRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ orderId: 101, paymentMethod: 'pix' }),
+          });
+          const payBody = await payRes.json();
+          assert.equal(payRes.status, 400);
+          assert.equal(payBody.code, 'PIX_UNAVAILABLE_IN_PRODUCTION');
+          assert.equal(state.paymentInserts.length, 0);
+
+          const confirmRes = await fetch(`${baseUrl}/api/checkout/orders/101/confirm-sandbox-pix`, {
+            method: 'POST',
+          });
+          const confirmBody = await confirmRes.json();
+          assert.equal(confirmRes.status, 403);
+          assert.equal(confirmBody.code, 'SANDBOX_PIX_DISABLED');
+        }
+      );
+    }
+  });
+
+  it('40. POST /api/admin/diagnostics/upstash exige requireAdmin, valida protocolo Upstash completo via HTTP REST, limpa chaves e nunca vaza segredos', async () => {
+    const fullApp = createApp({ getSupabaseFn: () => null, skipAutoInit: true });
+    const fullSrv = http.createServer(fullApp);
+    await new Promise<void>(r => fullSrv.listen(0, '127.0.0.1', r));
+    const fullAddr = fullSrv.address();
+    const fullPort = typeof fullAddr === 'object' && fullAddr ? fullAddr.port : 0;
+    try {
+      const unauthRes = await fetch(`http://127.0.0.1:${fullPort}/api/admin/diagnostics/upstash`, {
+        method: 'POST',
+      });
+      assert.equal(unauthRes.status, 401);
+    } finally {
+      await new Promise<void>(r => fullSrv.close(() => r()));
+    }
+
+    const nonAdminMiddleware = (_req: any, res: any) =>
+      res.status(403).json({ error: 'Acesso restrito a administradoras.' });
+    const { client: mockSb } = createMockSupabase();
+    await withTestServer(
+      app => {
+        app.use(
+          '/api/admin',
+          createAdminRouter(() => mockSb, [], nonAdminMiddleware, nonAdminMiddleware)
+        );
+      },
+      async baseUrl => {
+        const forbiddenRes = await fetch(`${baseUrl}/api/admin/diagnostics/upstash`, { method: 'POST' });
+        assert.equal(forbiddenRes.status, 403);
+      }
+    );
+
+    const unconfiguredIdem = new PaymentIdempotencyService({
+      envProvider: () => ({ VERCEL: '1', VERCEL_ENV: 'production' }),
+    });
+    const sandboxRede = new RedePaymentService({
+      envProvider: () => ({ REDE_ENVIRONMENT: 'sandbox' }),
+    });
+    await withTestServer(
+      app => {
+        app.use(
+          '/api/admin',
+          createAdminRouter(() => mockSb, [], fakeAdminMiddleware, fakeAdminMiddleware, {
+            redeService: sandboxRede,
+            idempotencyService: unconfiguredIdem,
+          })
+        );
+      },
+      async baseUrl => {
+        const res = await fetch(`${baseUrl}/api/admin/diagnostics/upstash`, { method: 'POST' });
+        const body = await res.json();
+        assert.equal(res.status, 200);
+        assert.equal(body.ok, false);
+        assert.equal(body.code, 'UPSTASH_ENV_MISSING');
+        assert.equal(body.mode, 'unconfigured');
+        assert.equal(body.env.urlConfigured, false);
+        assert.equal(body.env.tokenConfigured, false);
+        assert.equal(body.env.configured, false);
+      }
+    );
+
+    const backingRedis = new InMemoryRedisExecutor();
+    const secretToken = 'upstash-super-secret-token-99887766';
+    let capturedAuthHeaders = 0;
+
+    const upstashMockSrv = http.createServer(async (req, res) => {
+      try {
+        if (req.headers.authorization !== `Bearer ${secretToken}`) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+        capturedAuthHeaders++;
+
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const command = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const result = await backingRedis.execute(command);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ result }));
+      } catch (err: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err?.message || 'Redis mock error' }));
+      }
+    });
+
+    await new Promise<void>(r => upstashMockSrv.listen(0, '127.0.0.1', r));
+    const uAddr = upstashMockSrv.address();
+    const uPort = typeof uAddr === 'object' && uAddr ? uAddr.port : 0;
+    const upstashUrl = `http://127.0.0.1:${uPort}`;
+
+    try {
+      const configuredIdem = new PaymentIdempotencyService({
+        envProvider: () => ({
+          VERCEL: '1',
+          VERCEL_ENV: 'production',
+          UPSTASH_REDIS_REST_URL: upstashUrl,
+          UPSTASH_REDIS_REST_TOKEN: secretToken,
+        }),
+      });
+
+      const { client: mockSbUnused, state: unusedState } = createMockSupabase();
+      await withTestServer(
+        app => {
+          app.use(
+            '/api/admin',
+            createAdminRouter(() => mockSbUnused, [], fakeAdminMiddleware, fakeAdminMiddleware, {
+              redeService: sandboxRede,
+              idempotencyService: configuredIdem,
+            })
+          );
+        },
+        async baseUrl => {
+          const res = await fetch(`${baseUrl}/api/admin/diagnostics/upstash`, { method: 'POST' });
+          const rawText = await res.text();
+          const body = JSON.parse(rawText);
+
+          assert.equal(res.status, 200);
+          assert.equal(body.ok, true);
+          assert.equal(body.code, 'OK');
+          assert.equal(body.mode, 'upstash_rest');
+          assert.equal(body.cleanupConfirmed, true);
+          assert.equal(body.env.urlConfigured, true);
+          assert.equal(body.env.tokenConfigured, true);
+          assert.equal(body.env.configured, true);
+          assert.equal(body.env.redeEnvironment, 'sandbox');
+          assert.equal(body.env.strictDistributedRequired, true);
+
+          const expectedSteps = [
+            'ping',
+            'set_nx_px',
+            'lock_acquire_contention',
+            'lua_renew_lock',
+            'lua_begin_processing',
+            'lua_transition_attempt',
+            'lua_recover_attempt',
+            'lua_release_lock',
+            'cleanup_temporary_keys',
+          ];
+          assert.deepEqual(
+            body.steps.map((s: any) => s.name),
+            expectedSteps
+          );
+          assert.ok(body.steps.every((s: any) => s.ok === true && typeof s.durationMs === 'number'));
+          assert.ok(capturedAuthHeaders >= 15, 'Deve autenticar cada comando REST via Bearer token');
+
+          assert.equal(rawText.includes(secretToken), false);
+          assert.equal(rawText.includes(upstashUrl), false);
+
+          assert.equal(unusedState.paymentInserts.length, 0);
+          assert.equal(unusedState.auditInserts.length, 0);
+          assert.equal(unusedState.confirmRpcCalls.length, 0);
+        }
+      );
+    } finally {
+      await new Promise<void>(r => upstashMockSrv.close(() => r()));
+    }
+  });
+});
+
+
+

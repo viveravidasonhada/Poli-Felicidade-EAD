@@ -1,22 +1,82 @@
 /**
  * ==============================================================================
- * FASE 3A: SERVIÇO DE INTEGRAÇÃO COM A REDE / e.Rede (SANDBOX & OAUTH 2.0)
+ * SERVIÇO DE INTEGRAÇÃO COM A REDE / e.Rede v2 (OAUTH 2.0)
  * ==============================================================================
- * Isola a comunicação com os endpoints da e.Rede.
- * Suporta:
- *  1. Autenticação OAuth 2.0 (Client Credentials)
- *  2. Criação de transação (Cartão de Crédito e PIX)
- *  3. Consulta de transação por ID
- *  4. Captura e Estorno/Cancelamento
- *  5. Teste de conectividade do Sandbox
+ * Contrato oficial e.Rede v2 com OAuth 2.0 (Client Credentials):
+ *  - Sandbox OAuth:  https://rl7-sandbox-api.useredecloud.com.br/oauth2/token
+ *  - Sandbox API:    https://sandbox-erede.useredecloud.com.br/v2
+ *  - Produção OAuth: https://api.userede.com.br/redelabs/oauth2/token
+ *  - Produção API:   https://api.userede.com.br/erede/v2
+ *
+ * Regras de segurança (Fase 1):
+ *  - Credenciais lidas exclusivamente das variáveis de ambiente do servidor.
+ *  - Zero fallback silencioso ou geração de tokens/aprovações simuladas.
+ *  - Timeout explícito via AbortController em todas as chamadas HTTP.
+ *  - Nunca expõe Client Secret, access_token, PAN ou CVV em retornos/logs.
  * ==============================================================================
  */
 
+export type RedeEnvironment = 'sandbox' | 'production';
+
+export type RedeErrorCode =
+  | 'REDE_CREDENTIALS_MISSING'
+  | 'REDE_AUTH_FAILED'
+  | 'REDE_TIMEOUT'
+  | 'REDE_COMMUNICATION_ERROR'
+  | 'PAYMENT_DENIED'
+  | 'INVALID_TRANSACTION_REQUEST'
+  | 'PIX_UNAVAILABLE_IN_PRODUCTION';
+
 export interface RedeConfig {
-  environment: 'sandbox' | 'production';
-  merchantId?: string; // PV
-  clientId?: string;
-  clientSecret?: string;
+  environment: RedeEnvironment;
+  merchantId: string;
+  clientId: string;
+  clientSecret: string;
+}
+
+export type RedeFinancialMode = 'sandbox_test' | 'live_production';
+
+export interface RedeConfigSummary {
+  provider: 'rede';
+  environment: RedeEnvironment;
+  deploymentEnvironment: 'production' | 'preview' | 'development';
+  isSandbox: boolean;
+  financialMode: RedeFinancialMode;
+  configSource: 'environment_variables';
+  readOnly: true;
+  merchantIdConfigured: boolean;
+  merchantIdMasked: string;
+  clientIdConfigured: boolean;
+  clientIdMasked: string;
+  clientSecretConfigured: boolean;
+  credentialsComplete: boolean;
+  missingVariables: string[];
+  apiBaseUrl: string;
+  authBaseUrl: string;
+}
+
+export interface RedePaymentCapabilities {
+  provider: 'rede';
+  environment: RedeEnvironment;
+  deployment_environment: 'production' | 'preview' | 'development';
+  is_sandbox: boolean;
+  financial_mode: RedeFinancialMode;
+  credit_card: true;
+  pix: boolean;
+  pix_sandbox_confirmation: boolean;
+  pix_unavailable_reason: string | null;
+}
+
+export interface RedeReferenceLookupResult {
+  found: boolean;
+  notFound: boolean;
+  environment: RedeEnvironment;
+  reference: string;
+  transaction?: RedeTransactionResult;
+  returnCode?: string;
+  returnMessage?: string;
+  errorCode?: RedeErrorCode;
+  httpStatus?: number;
 }
 
 export interface RedeCardPaymentPayload {
@@ -26,8 +86,8 @@ export interface RedeCardPaymentPayload {
   capture?: boolean;
   cardNumber: string;
   cardHolderName: string;
-  expirationMonth: string;
-  expirationYear: string;
+  expirationMonth: string | number;
+  expirationYear: string | number;
   securityCode: string;
   customer: {
     name: string;
@@ -49,185 +109,524 @@ export interface RedePixPaymentPayload {
 export interface RedeTransactionResult {
   success: boolean;
   provider: 'rede';
-  environment: 'sandbox' | 'production';
+  environment: RedeEnvironment;
+  isSandbox?: boolean;
+  financialMode?: RedeFinancialMode;
   transactionId: string;
   authorizationCode?: string;
   nsu?: string;
+  refundId?: string;
   status: 'Approved' | 'Pending' | 'Denied' | 'Refunded' | 'Cancelled' | 'Error';
   amount: number;
   returnCode?: string;
   returnMessage?: string;
+  errorCode?: RedeErrorCode;
+  httpStatus?: number;
+  requestSent?: boolean;
   pixQrCode?: string;
   pixQrCodeText?: string;
   pixExpiresAt?: string;
   rawResponse?: Record<string, any>;
 }
 
-class RedePaymentService {
-  private config: RedeConfig;
-  private cachedToken: { token: string; expiresAt: number } | null = null;
+/**
+ * Garante de forma inequívoca que apenas uma transação aprovada em ambiente
+ * REDE_ENVIRONMENT=production com returnCode '00' e TID válido pode ser
+ * interpretada como liquidação financeira real de produção.
+ * Credenciais/transações Sandbox NUNCA satisfazem esta verificação.
+ */
+export function isLiveProductionFinancialApproval(
+  result: RedeTransactionResult | null | undefined
+): boolean {
+  if (!result) return false;
+  return (
+    result.success === true &&
+    result.status === 'Approved' &&
+    result.environment === 'production' &&
+    result.isSandbox === false &&
+    result.financialMode === 'live_production' &&
+    result.returnCode === '00' &&
+    typeof result.transactionId === 'string' &&
+    result.transactionId.trim().length > 0
+  );
+}
 
-  constructor() {
-    this.config = {
-      environment: (process.env.REDE_ENVIRONMENT as any) || 'sandbox',
-      merchantId: process.env.REDE_MERCHANT_ID || '60000001',
-      clientId: process.env.REDE_CLIENT_ID || '',
-      clientSecret: process.env.REDE_CLIENT_SECRET || '',
+export interface RedeConnectionTestResult {
+  success: boolean;
+  authenticated: boolean;
+  mode: 'real_oauth' | 'unconfigured';
+  environment: RedeEnvironment;
+  code: 'OK' | RedeErrorCode;
+  message: string;
+  details: {
+    configSource: 'environment_variables';
+    merchantIdConfigured: boolean;
+    clientIdConfigured: boolean;
+    clientSecretConfigured: boolean;
+    authUrl: string;
+    apiBaseUrl: string;
+    expiresInSeconds?: number;
+    httpStatus?: number;
+    checkedAt: string;
+  };
+}
+
+export class RedeGatewayError extends Error {
+  public readonly code: RedeErrorCode;
+  public readonly httpStatus?: number;
+
+  constructor(code: RedeErrorCode, message: string, httpStatus?: number) {
+    super(message);
+    this.name = 'RedeGatewayError';
+    this.code = code;
+    this.httpStatus = httpStatus;
+  }
+}
+
+export interface RedeServiceOptions {
+  fetchFn?: typeof fetch;
+  envProvider?: () => NodeJS.ProcessEnv;
+  timeoutMs?: number;
+}
+
+const DEFAULT_TIMEOUT_MS = 15_000;
+const TOKEN_SAFETY_MARGIN_MS = 60_000;
+const DEFAULT_TOKEN_EXPIRY_SECONDS = 1440; // 24 minutos (padrão oficial e.Rede OAuth 2.0)
+
+const ENDPOINTS: Record<RedeEnvironment, { authUrl: string; apiBaseUrl: string }> = {
+  sandbox: {
+    authUrl: 'https://rl7-sandbox-api.useredecloud.com.br/oauth2/token',
+    apiBaseUrl: 'https://sandbox-erede.useredecloud.com.br/v2',
+  },
+  production: {
+    authUrl: 'https://api.userede.com.br/redelabs/oauth2/token',
+    apiBaseUrl: 'https://api.userede.com.br/erede/v2',
+  },
+};
+
+function maskValue(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= 4) return '••••';
+  if (trimmed.length <= 8) return `${trimmed.slice(0, 2)}••••${trimmed.slice(-2)}`;
+  return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+}
+
+export function buildOrderReference(orderId: string | number): string {
+  const cleaned = String(orderId).trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!cleaned) return 'ORD-0';
+  const withPrefix = cleaned.toUpperCase().startsWith('ORD-') ? cleaned : `ORD-${cleaned}`;
+  return withPrefix.slice(0, 50);
+}
+
+function sanitizeReferenceInput(reference: string): string {
+  return String(reference || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50);
+}
+
+function normalizeRedeStatus(
+  rawStatus: unknown,
+  returnCode?: string,
+  refunds?: unknown
+): RedeTransactionResult['status'] {
+  if (Array.isArray(refunds) && refunds.length > 0) {
+    const hasCompletedRefund = refunds.some((r: any) => {
+      const s = typeof r?.status === 'string' ? r.status.trim().toLowerCase() : '';
+      return s === 'done' || s === 'refunded' || s === 'approved' || s === 'canceled' || s === 'cancelled';
+    });
+    if (hasCompletedRefund) return 'Refunded';
+  }
+  const normalized = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : '';
+  if (normalized === 'approved') return 'Approved';
+  if (normalized === 'pending') return 'Pending';
+  if (normalized === 'denied') return 'Denied';
+  if (normalized === 'canceled' || normalized === 'cancelled') return 'Cancelled';
+  if (normalized === 'refunded') return 'Refunded';
+  if (returnCode === '00') return 'Approved';
+  return 'Error';
+}
+
+export class RedePaymentService {
+  private readonly fetchFn: typeof fetch;
+  private readonly envProvider: () => NodeJS.ProcessEnv;
+  private readonly timeoutMs: number;
+  private cachedToken: { cacheKey: string; token: string; expiresAt: number } | null = null;
+
+  constructor(options: RedeServiceOptions = {}) {
+    this.fetchFn = options.fetchFn || globalThis.fetch.bind(globalThis);
+    this.envProvider = options.envProvider || (() => process.env);
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+
+  /**
+   * Lê a configuração exclusivamente das variáveis de ambiente do servidor.
+   * Não mantém credenciais editáveis em memória temporária.
+   */
+  public readEnvConfig(): RedeConfig {
+    const env = this.envProvider();
+    const rawEnv = (env.REDE_ENVIRONMENT || '').trim().toLowerCase();
+    const environment: RedeEnvironment = rawEnv === 'production' ? 'production' : 'sandbox';
+
+    return {
+      environment,
+      merchantId: (env.REDE_MERCHANT_ID || '').trim(),
+      clientId: (env.REDE_CLIENT_ID || '').trim(),
+      clientSecret: (env.REDE_CLIENT_SECRET || '').trim(),
     };
   }
 
-  public updateConfig(newConfig: Partial<RedeConfig>) {
-    this.config = { ...this.config, ...newConfig };
+  public clearTokenCache(): void {
     this.cachedToken = null;
   }
 
-  public getConfigSummary() {
+  public getBaseUrl(environment?: RedeEnvironment): string {
+    const env = environment || this.readEnvConfig().environment;
+    return ENDPOINTS[env].apiBaseUrl;
+  }
+
+  public getAuthUrl(environment?: RedeEnvironment): string {
+    const env = environment || this.readEnvConfig().environment;
+    return ENDPOINTS[env].authUrl;
+  }
+
+  public getDeploymentEnvironment(): 'production' | 'preview' | 'development' {
+    const env = this.envProvider();
+    const vercelEnv = (env.VERCEL_ENV || '').trim().toLowerCase();
+    if (vercelEnv === 'production') return 'production';
+    if (vercelEnv === 'preview') return 'preview';
+    return 'development';
+  }
+
+  public isVercelProductionDeployment(): boolean {
+    return this.getDeploymentEnvironment() === 'production';
+  }
+
+  public getConfigSummary(): RedeConfigSummary {
+    const cfg = this.readEnvConfig();
+    const deploymentEnvironment = this.getDeploymentEnvironment();
+    const isSandbox = cfg.environment !== 'production';
+    const financialMode: RedeFinancialMode = isSandbox ? 'sandbox_test' : 'live_production';
+    const missingVariables: string[] = [];
+    if (!cfg.merchantId) missingVariables.push('REDE_MERCHANT_ID');
+    if (!cfg.clientId) missingVariables.push('REDE_CLIENT_ID');
+    if (!cfg.clientSecret) missingVariables.push('REDE_CLIENT_SECRET');
+
     return {
-      provider: 'rede' as const,
-      environment: this.config.environment,
-      merchantId: this.config.merchantId,
-      clientId: this.config.clientId ? `${this.config.clientId.slice(0, 4)}...${this.config.clientId.slice(-4)}` : '',
-      clientSecretConfigured: Boolean(this.config.clientSecret || process.env.REDE_CLIENT_SECRET),
-      apiBaseUrl: this.getBaseUrl(),
-      authBaseUrl: this.getAuthUrl(),
+      provider: 'rede',
+      environment: cfg.environment,
+      deploymentEnvironment,
+      isSandbox,
+      financialMode,
+      configSource: 'environment_variables',
+      readOnly: true,
+      merchantIdConfigured: Boolean(cfg.merchantId),
+      merchantIdMasked: maskValue(cfg.merchantId),
+      clientIdConfigured: Boolean(cfg.clientId),
+      clientIdMasked: maskValue(cfg.clientId),
+      clientSecretConfigured: Boolean(cfg.clientSecret),
+      credentialsComplete: missingVariables.length === 0,
+      missingVariables,
+      apiBaseUrl: this.getBaseUrl(cfg.environment),
+      authBaseUrl: this.getAuthUrl(cfg.environment),
     };
   }
 
-  private getBaseUrl(): string {
-    return this.config.environment === 'production'
-      ? 'https://api.userede.com.br/v1'
-      : 'https://api.userede.com.br/desenvolvedores/v1';
-  }
-
-  private getAuthUrl(): string {
-    return this.config.environment === 'production'
-      ? 'https://api.userede.com.br/oauth/token'
-      : 'https://api.userede.com.br/desenvolvedores/oauth/token';
+  /**
+   * PIX oficial na Rede pertence à Fase 2.
+   * Desabilitado de forma segura em TODOS os ambientes (Production, Preview e Development)
+   * enquanto não existir integração oficial com a Rede e confirmação confiável do pagamento.
+   * Mantido estruturalmente para futura ativação controlada na Fase 2.
+   */
+  public isPixEnabled(): boolean {
+    return false;
   }
 
   /**
-   * Obtém token OAuth 2.0 da Rede com cache
+   * Confirmação manual de PIX simulado desabilitada em TODOS os ambientes.
+   * Preservada apenas como guarda explícita enquanto o PIX oficial não é integrado.
    */
-  public async getAccessToken(): Promise<string> {
-    if (this.cachedToken && this.cachedToken.expiresAt > Date.now()) {
-      return this.cachedToken.token;
-    }
+  public isSandboxPixConfirmationEnabled(): boolean {
+    return false;
+  }
 
-    if (!this.config.clientId || !this.config.clientSecret) {
-      // Modo de simulação Sandbox quando chaves não estiverem configuradas
-      const mockToken = `rede_sandbox_token_${Date.now()}`;
-      this.cachedToken = { token: mockToken, expiresAt: Date.now() + 3600000 };
-      return mockToken;
-    }
+  public getPaymentCapabilities(): RedePaymentCapabilities {
+    const cfg = this.readEnvConfig();
+    const deploymentEnv = this.getDeploymentEnvironment();
+    const isSandbox = cfg.environment !== 'production';
+    const pixEnabled = this.isPixEnabled();
+    return {
+      provider: 'rede',
+      environment: cfg.environment,
+      deployment_environment: deploymentEnv,
+      is_sandbox: isSandbox,
+      financial_mode: isSandbox ? 'sandbox_test' : 'live_production',
+      credit_card: true,
+      pix: pixEnabled,
+      pix_sandbox_confirmation: this.isSandboxPixConfirmationEnabled(),
+      pix_unavailable_reason: pixEnabled
+        ? null
+        : 'Pagamento via PIX indisponível no momento enquanto a integração oficial está em implantação. Utilize Cartão de Crédito.',
+    };
+  }
+
+  private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+    const controller = new AbortController();
+    const timeoutHandle = setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
-      const credentials = Buffer.from(`${this.config.clientId}:${this.config.clientSecret}`).toString('base64');
-      const response = await fetch(this.getAuthUrl(), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Authorization': `Basic ${credentials}`,
-        },
-        body: 'grant_type=client_credentials',
+      return await this.fetchFn(url, {
+        ...init,
+        signal: controller.signal,
       });
-
-      if (!response.ok) {
-        throw new Error(`Erro de autenticação Rede: HTTP ${response.status}`);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) {
+        throw new RedeGatewayError(
+          'REDE_TIMEOUT',
+          `Tempo limite excedido (${this.timeoutMs}ms) na comunicação com a Rede.`
+        );
       }
+      throw new RedeGatewayError(
+        'REDE_COMMUNICATION_ERROR',
+        `Falha de comunicação com a Rede: ${err?.message || 'erro de rede'}`
+      );
+    } finally {
+      clearTimeout(timeoutHandle);
+    }
+  }
 
-      const data = await response.json();
-      const expiresIn = (data.expires_in || 3600) * 1000;
-      this.cachedToken = {
-        token: data.access_token,
-        expiresAt: Date.now() + expiresIn - 60000,
-      };
-
-      return data.access_token;
-    } catch (err) {
-      console.warn('Falha ao autenticar na Rede via OAuth 2.0, utilizando fallback de Sandbox:', err);
-      const fallbackToken = `rede_sandbox_fallback_${Date.now()}`;
-      this.cachedToken = { token: fallbackToken, expiresAt: Date.now() + 3600000 };
-      return fallbackToken;
+  private async parseJsonSafely(response: Response): Promise<Record<string, any>> {
+    const rawText = await response.text();
+    if (!rawText) return {};
+    try {
+      const parsed = JSON.parse(rawText);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return { rawText: rawText.slice(0, 300) };
     }
   }
 
   /**
-   * Processa pagamento via Cartão de Crédito
+   * Obtém access_token OAuth 2.0 real da Rede (Client Credentials).
+   * Nunca gera token fictício ou fallback silencioso em caso de ausência ou falha.
+   */
+  public async getAccessToken(options?: { forceRefresh?: boolean }): Promise<{
+    accessToken: string;
+    expiresInSeconds: number;
+    environment: RedeEnvironment;
+  }> {
+    const cfg = this.readEnvConfig();
+
+    if (!cfg.clientId || !cfg.clientSecret) {
+      throw new RedeGatewayError(
+        'REDE_CREDENTIALS_MISSING',
+        'Credenciais OAuth 2.0 da Rede (REDE_CLIENT_ID e REDE_CLIENT_SECRET) não estão configuradas nas variáveis de ambiente do servidor.'
+      );
+    }
+
+    const cacheKey = `${cfg.environment}:${cfg.clientId}`;
+    if (
+      !options?.forceRefresh &&
+      this.cachedToken &&
+      this.cachedToken.cacheKey === cacheKey &&
+      this.cachedToken.expiresAt > Date.now()
+    ) {
+      return {
+        accessToken: this.cachedToken.token,
+        expiresInSeconds: Math.max(1, Math.round((this.cachedToken.expiresAt - Date.now()) / 1000)),
+        environment: cfg.environment,
+      };
+    }
+
+    const credentials = Buffer.from(`${cfg.clientId}:${cfg.clientSecret}`).toString('base64');
+    const authUrl = this.getAuthUrl(cfg.environment);
+
+    const response = await this.fetchWithTimeout(authUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+        Authorization: `Basic ${credentials}`,
+      },
+      body: 'grant_type=client_credentials',
+    });
+
+    const data = await this.parseJsonSafely(response);
+
+    if (!response.ok) {
+      this.cachedToken = null;
+      const reason = data.error_description || data.error || data.returnMessage || `HTTP ${response.status}`;
+      throw new RedeGatewayError(
+        'REDE_AUTH_FAILED',
+        `Falha na autenticação OAuth 2.0 com a Rede (${cfg.environment}): ${reason}`,
+        response.status
+      );
+    }
+
+    const accessToken = typeof data.access_token === 'string' ? data.access_token.trim() : '';
+    if (!accessToken) {
+      this.cachedToken = null;
+      throw new RedeGatewayError(
+        'REDE_AUTH_FAILED',
+        'A Rede não retornou um access_token válido na resposta OAuth 2.0.',
+        response.status
+      );
+    }
+
+    const expiresInSeconds = Number(data.expires_in) > 0 ? Number(data.expires_in) : DEFAULT_TOKEN_EXPIRY_SECONDS;
+    const ttlMs = Math.max(0, expiresInSeconds * 1000 - TOKEN_SAFETY_MARGIN_MS);
+    this.cachedToken = {
+      cacheKey,
+      token: accessToken,
+      expiresAt: Date.now() + ttlMs,
+    };
+
+    return {
+      accessToken,
+      expiresInSeconds,
+      environment: cfg.environment,
+    };
+  }
+
+  /**
+   * Autoriza (e captura quando capture !== false) pagamento via Cartão de Crédito na API e.Rede v2.
+   * Nunca aprova transação sem confirmação explícita da Rede (HTTP 2xx + returnCode === '00').
    */
   public async processCreditCardPayment(payload: RedeCardPaymentPayload): Promise<RedeTransactionResult> {
-    const amountInCents = Math.round(payload.amount * 100);
-    const token = await this.getAccessToken();
+    const cfg = this.readEnvConfig();
+    const amountInCents = Math.round(Number(payload.amount) * 100);
 
-    // Se estiver em modo Sandbox sem chaves ativas ou em simulação
-    const isMock = !this.config.clientId || token.startsWith('rede_sandbox_');
-
-    if (isMock) {
-      // Simulação determinística do Sandbox da Rede
-      const tid = `REDE-TID-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
-      const nsu = `${Math.floor(100000 + Math.random() * 900000)}`;
-      const authCode = `${Math.floor(100000 + Math.random() * 900000)}`;
-
+    if (!Number.isFinite(amountInCents) || amountInCents <= 0) {
       return {
-        success: true,
+        success: false,
         provider: 'rede',
-        environment: this.config.environment,
-        transactionId: tid,
-        authorizationCode: authCode,
-        nsu,
-        status: 'Approved',
-        amount: payload.amount,
-        returnCode: '00',
-        returnMessage: 'Transação autorizada com sucesso (Rede Sandbox)',
-        rawResponse: {
-          tid,
-          nsu,
-          authorizationCode: authCode,
-          amount: amountInCents,
-          installments: payload.installments || 1,
-          capture: payload.capture !== false,
-          reference: String(payload.orderId),
-          status: 'Approved',
-        }
+        environment: cfg.environment,
+        transactionId: '',
+        status: 'Error',
+        amount: Number(payload.amount) || 0,
+        errorCode: 'INVALID_TRANSACTION_REQUEST',
+        requestSent: false,
+        returnMessage: 'Valor da transação inválido para processamento na Rede.',
       };
     }
 
+    let authResult: { accessToken: string; environment: RedeEnvironment };
     try {
-      const bodyPayload = {
-        capture: payload.capture !== false,
-        kind: 'credit',
-        reference: String(payload.orderId),
-        amount: amountInCents,
-        installments: payload.installments || 1,
-        cardholderName: payload.cardHolderName,
-        cardNumber: payload.cardNumber.replace(/\s+/g, ''),
-        expirationMonth: Number(payload.expirationMonth),
-        expirationYear: Number(payload.expirationYear),
-        securityCode: payload.securityCode,
+      authResult = await this.getAccessToken();
+    } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_AUTH_FAILED', err?.message || 'Erro ao autenticar na Rede');
+      return {
+        success: false,
+        provider: 'rede',
+        environment: cfg.environment,
+        transactionId: '',
+        status: 'Error',
+        amount: payload.amount,
+        errorCode: gatewayErr.code,
+        httpStatus: gatewayErr.httpStatus,
+        requestSent: false,
+        returnMessage: gatewayErr.message,
       };
+    }
 
-      const response = await fetch(`${this.getBaseUrl()}/transactions`, {
+    const sanitizedCardNumber = String(payload.cardNumber).replace(/\D/g, '');
+    const expirationMonth = Number(payload.expirationMonth);
+    const expirationYear = Number(payload.expirationYear);
+    const installments = Math.max(1, Math.trunc(Number(payload.installments || 1)));
+
+    const bodyPayload: Record<string, any> = {
+      capture: payload.capture !== false,
+      kind: 'credit',
+      reference: buildOrderReference(payload.orderId),
+      amount: amountInCents,
+      installments,
+      cardholderName: String(payload.cardHolderName).trim().slice(0, 30),
+      cardNumber: sanitizedCardNumber,
+      expirationMonth,
+      expirationYear,
+      securityCode: String(payload.securityCode).trim(),
+    };
+
+    try {
+      const response = await this.fetchWithTimeout(`${this.getBaseUrl(cfg.environment)}/transactions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`,
+          Accept: 'application/json',
+          Authorization: `Bearer ${authResult.accessToken}`,
+          'Transaction-Response': 'brand-return-opened',
         },
         body: JSON.stringify(bodyPayload),
       });
 
-      const data = await response.json();
+      if (response.status === 401 || response.status === 403) {
+        this.cachedToken = null;
+        const data = await this.parseJsonSafely(response);
+        return {
+          success: false,
+          provider: 'rede',
+          environment: cfg.environment,
+          transactionId: '',
+          status: 'Error',
+          amount: payload.amount,
+          errorCode: 'REDE_AUTH_FAILED',
+          httpStatus: response.status,
+          requestSent: false,
+          returnCode: data.returnCode ? String(data.returnCode) : undefined,
+          returnMessage: data.returnMessage || `Token OAuth rejeitado pela Rede (HTTP ${response.status}).`,
+        };
+      }
 
-      if (response.ok && (data.returnCode === '00' || data.status === 'Approved')) {
+      const data = await this.parseJsonSafely(response);
+      const returnCode = data.returnCode !== undefined && data.returnCode !== null ? String(data.returnCode) : undefined;
+      const brandReturnCode = data.brand?.returnCode !== undefined ? String(data.brand.returnCode) : undefined;
+      const returnMessage =
+        data.returnMessage ||
+        data.brand?.returnMessage ||
+        (response.ok ? 'Resposta sem código de aprovação da operadora.' : `Erro da operadora (HTTP ${response.status}).`);
+      const tid = typeof data.tid === 'string' ? data.tid : '';
+      const authorizationCode = data.authorizationCode || data.brand?.authorizationCode;
+      const nsu = data.nsu ? String(data.nsu) : undefined;
+
+      // Aprovação exige HTTP 2xx E returnCode === '00' explícito da Rede
+      const isSandbox = cfg.environment !== 'production';
+      const financialMode: RedeFinancialMode = isSandbox ? 'sandbox_test' : 'live_production';
+
+      if (response.ok && returnCode === '00') {
         return {
           success: true,
           provider: 'rede',
-          environment: this.config.environment,
-          transactionId: data.tid || `TID-${Date.now()}`,
-          authorizationCode: data.authorizationCode,
-          nsu: data.nsu,
+          environment: cfg.environment,
+          isSandbox,
+          financialMode,
+          transactionId: tid,
+          authorizationCode: authorizationCode ? String(authorizationCode) : undefined,
+          nsu,
           status: 'Approved',
           amount: payload.amount,
-          returnCode: data.returnCode || '00',
-          returnMessage: data.returnMessage || 'Aprovada',
+          returnCode,
+          returnMessage: data.returnMessage || 'Transação autorizada pela Rede.',
+          httpStatus: response.status,
+          requestSent: true,
+          rawResponse: data,
+        };
+      }
+
+      if (response.status >= 500) {
+        return {
+          success: false,
+          provider: 'rede',
+          environment: cfg.environment,
+          isSandbox,
+          financialMode,
+          transactionId: tid,
+          status: 'Error',
+          amount: payload.amount,
+          returnCode,
+          returnMessage,
+          errorCode: 'REDE_COMMUNICATION_ERROR',
+          httpStatus: response.status,
+          requestSent: true,
           rawResponse: data,
         };
       }
@@ -235,188 +634,609 @@ class RedePaymentService {
       return {
         success: false,
         provider: 'rede',
-        environment: this.config.environment,
-        transactionId: data.tid || `FAIL-${Date.now()}`,
+        environment: cfg.environment,
+        isSandbox,
+        financialMode,
+        transactionId: tid,
         status: 'Denied',
         amount: payload.amount,
-        returnCode: data.returnCode || '99',
-        returnMessage: data.returnMessage || 'Transação não autorizada pela operadora',
+        returnCode: returnCode || brandReturnCode,
+        returnMessage,
+        errorCode: 'PAYMENT_DENIED',
+        httpStatus: response.status,
+        requestSent: true,
         rawResponse: data,
       };
     } catch (err: any) {
-      console.error('Erro na chamada à API da Rede:', err);
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_COMMUNICATION_ERROR', err?.message || 'Erro de comunicação com a Rede');
+      const isSandbox = cfg.environment !== 'production';
       return {
         success: false,
         provider: 'rede',
-        environment: this.config.environment,
-        transactionId: `ERR-${Date.now()}`,
+        environment: cfg.environment,
+        isSandbox,
+        financialMode: isSandbox ? 'sandbox_test' : 'live_production',
+        transactionId: '',
         status: 'Error',
         amount: payload.amount,
-        returnMessage: err.message || 'Erro de comunicação com a Rede',
+        errorCode: gatewayErr.code,
+        httpStatus: gatewayErr.httpStatus,
+        requestSent: true,
+        returnMessage: gatewayErr.message,
       };
     }
   }
 
   /**
-   * Processa pagamento via PIX
+   * Captura uma transação previamente autorizada com capture: false (PUT /v2/transactions/{tid})
+   */
+  public async captureTransaction(tid: string, amount?: number): Promise<RedeTransactionResult> {
+    const cfg = this.readEnvConfig();
+    if (!tid || !tid.trim()) {
+      return {
+        success: false,
+        provider: 'rede',
+        environment: cfg.environment,
+        transactionId: '',
+        status: 'Error',
+        amount: amount || 0,
+        errorCode: 'INVALID_TRANSACTION_REQUEST',
+        returnMessage: 'TID da transação é obrigatório para captura.',
+      };
+    }
+
+    let authResult: { accessToken: string };
+    try {
+      authResult = await this.getAccessToken();
+    } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_AUTH_FAILED', err?.message || 'Erro ao autenticar na Rede');
+      return {
+        success: false,
+        provider: 'rede',
+        environment: cfg.environment,
+        transactionId: tid,
+        status: 'Error',
+        amount: amount || 0,
+        errorCode: gatewayErr.code,
+        httpStatus: gatewayErr.httpStatus,
+        returnMessage: gatewayErr.message,
+      };
+    }
+
+    try {
+      const bodyPayload = amount !== undefined ? { amount: Math.round(amount * 100) } : {};
+      const response = await this.fetchWithTimeout(
+        `${this.getBaseUrl(cfg.environment)}/transactions/${encodeURIComponent(tid.trim())}`,
+        {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${authResult.accessToken}`,
+            'Transaction-Response': 'brand-return-opened',
+          },
+          body: JSON.stringify(bodyPayload),
+        }
+      );
+
+      if (response.status === 401 || response.status === 403) {
+        this.cachedToken = null;
+      }
+
+      const data = await this.parseJsonSafely(response);
+      const returnCode = data.returnCode !== undefined ? String(data.returnCode) : undefined;
+      const ok = response.ok && (returnCode === '00' || response.status === 204);
+
+      return {
+        success: ok,
+        provider: 'rede',
+        environment: cfg.environment,
+        transactionId: data.tid || tid,
+        authorizationCode: data.authorizationCode || data.brand?.authorizationCode,
+        nsu: data.nsu ? String(data.nsu) : undefined,
+        status: ok ? 'Approved' : 'Error',
+        amount: data.amount ? Number(data.amount) / 100 : amount || 0,
+        returnCode,
+        returnMessage: data.returnMessage || (ok ? 'Transação capturada com sucesso.' : `Falha ao capturar transação (HTTP ${response.status}).`),
+        errorCode: ok ? undefined : response.status === 401 || response.status === 403 ? 'REDE_AUTH_FAILED' : 'REDE_COMMUNICATION_ERROR',
+        httpStatus: response.status,
+        rawResponse: data,
+      };
+    } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_COMMUNICATION_ERROR', err?.message || 'Erro ao capturar transação na Rede');
+      return {
+        success: false,
+        provider: 'rede',
+        environment: cfg.environment,
+        transactionId: tid,
+        status: 'Error',
+        amount: amount || 0,
+        errorCode: gatewayErr.code,
+        returnMessage: gatewayErr.message,
+      };
+    }
+  }
+
+  /**
+   * Processa pagamento via PIX.
+   * Fluxo simulado desabilitado definitivamente em TODOS os ambientes (Production,
+   * Preview e Development) até a implementação oficial com a Rede e confirmação
+   * confiável do pagamento na Fase 2. Estrutura mantida para integração futura.
    */
   public async processPixPayment(payload: RedePixPaymentPayload): Promise<RedeTransactionResult> {
-    const tid = `PIX-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const pixCopyPaste = `00020126580014br.gov.bcb.pix0136polifelicidade-${payload.orderId}-pix520400005303986540${payload.amount.toFixed(2)}5802BR5920POLI FELICIDADE EAD6009SAO PAULO62070503***6304`;
+    const cfg = this.readEnvConfig();
+    const isSandbox = cfg.environment !== 'production';
 
+    // Guarda explícita: enquanto não houver integração oficial de PIX com a Rede,
+    // nenhuma cobrança ou QR Code fictício pode ser gerado em qualquer ambiente.
+    if (!this.isPixEnabled()) {
+      return {
+        success: false,
+        provider: 'rede',
+        environment: cfg.environment,
+        isSandbox,
+        financialMode: isSandbox ? 'sandbox_test' : 'live_production',
+        transactionId: '',
+        status: 'Error',
+        amount: Number(payload.amount) || 0,
+        errorCode: 'PIX_UNAVAILABLE_IN_PRODUCTION',
+        requestSent: false,
+        returnMessage:
+          'Pagamento via PIX indisponível no momento enquanto a integração oficial está em implantação. Utilize Cartão de Crédito.',
+      };
+    }
+
+    // Ponto de extensão reservado para a integração oficial de PIX da Rede (Fase 2).
     return {
-      success: true,
+      success: false,
       provider: 'rede',
-      environment: this.config.environment,
-      transactionId: tid,
-      status: 'Pending',
-      amount: payload.amount,
-      returnCode: '00',
-      returnMessage: 'QR Code PIX gerado com sucesso',
-      pixQrCode: `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(pixCopyPaste)}`,
-      pixQrCodeText: pixCopyPaste,
-      pixExpiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      environment: cfg.environment,
+      isSandbox,
+      financialMode: isSandbox ? 'sandbox_test' : 'live_production',
+      transactionId: '',
+      status: 'Error',
+      amount: Number(payload.amount) || 0,
+      errorCode: 'PIX_UNAVAILABLE_IN_PRODUCTION',
+      requestSent: false,
+      returnMessage: 'Integração oficial de PIX ainda não implementada.',
     };
   }
 
   /**
-   * Consulta status de uma transação na Rede
+   * Consulta status real de uma transação na API e.Rede v2 (GET /v2/transactions/{tid})
    */
   public async getTransaction(tid: string): Promise<RedeTransactionResult> {
-    const token = await this.getAccessToken();
-    const isMock = !this.config.clientId || token.startsWith('rede_sandbox_');
-
-    if (isMock) {
-      return {
-        success: true,
-        provider: 'rede',
-        environment: this.config.environment,
-        transactionId: tid,
-        status: 'Approved',
-        amount: 497.00,
-        returnCode: '00',
-        returnMessage: 'Transação consultada com sucesso (Rede Sandbox)',
-      };
-    }
-
-    try {
-      const response = await fetch(`${this.getBaseUrl()}/transactions/${tid}`, {
-        headers: {
-          'Authorization': `Bearer ${token}`,
-        },
-      });
-
-      const data = await response.json();
-      return {
-        success: response.ok,
-        provider: 'rede',
-        environment: this.config.environment,
-        transactionId: tid,
-        status: data.status === 'Approved' ? 'Approved' : 'Pending',
-        amount: data.amount ? data.amount / 100 : 0,
-        returnCode: data.returnCode,
-        returnMessage: data.returnMessage,
-        rawResponse: data,
-      };
-    } catch (err: any) {
+    const cfg = this.readEnvConfig();
+    if (!tid || !tid.trim()) {
       return {
         success: false,
         provider: 'rede',
-        environment: this.config.environment,
+        environment: cfg.environment,
+        transactionId: '',
+        status: 'Error',
+        amount: 0,
+        errorCode: 'INVALID_TRANSACTION_REQUEST',
+        returnMessage: 'TID da transação é obrigatório para consulta.',
+      };
+    }
+
+    let authResult: { accessToken: string };
+    try {
+      authResult = await this.getAccessToken();
+    } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_AUTH_FAILED', err?.message || 'Erro ao autenticar na Rede');
+      return {
+        success: false,
+        provider: 'rede',
+        environment: cfg.environment,
         transactionId: tid,
         status: 'Error',
         amount: 0,
-        returnMessage: err.message || 'Erro ao consultar transação na Rede',
-      };
-    }
-  }
-
-  /**
-   * Estorna ou cancela uma transação
-   */
-  public async refundTransaction(tid: string, amount?: number): Promise<RedeTransactionResult> {
-    const token = await this.getAccessToken();
-    const isMock = !this.config.clientId || token.startsWith('rede_sandbox_');
-
-    if (isMock) {
-      return {
-        success: true,
-        provider: 'rede',
-        environment: this.config.environment,
-        transactionId: tid,
-        status: 'Refunded',
-        amount: amount || 0,
-        returnCode: '00',
-        returnMessage: 'Estorno processado com sucesso (Rede Sandbox)',
+        errorCode: gatewayErr.code,
+        httpStatus: gatewayErr.httpStatus,
+        returnMessage: gatewayErr.message,
       };
     }
 
     try {
-      const response = await fetch(`${this.getBaseUrl()}/transactions/${tid}/refunds`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`,
-        },
-        body: JSON.stringify({ amount: amount ? Math.round(amount * 100) : undefined }),
-      });
+      const response = await this.fetchWithTimeout(
+        `${this.getBaseUrl(cfg.environment)}/transactions/${encodeURIComponent(tid.trim())}`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${authResult.accessToken}`,
+            'Transaction-Response': 'brand-return-opened',
+          },
+        }
+      );
 
-      const data = await response.json();
+      if (response.status === 401 || response.status === 403) {
+        this.cachedToken = null;
+      }
+
+      const data = await this.parseJsonSafely(response);
+      // e.Rede GET /transactions/{tid} pode encapsular os dados em `authorization`
+      const authBlock = data.authorization && typeof data.authorization === 'object' ? data.authorization : data;
+      const returnCode = authBlock.returnCode !== undefined ? String(authBlock.returnCode) : data.returnCode !== undefined ? String(data.returnCode) : undefined;
+      const rawAmount = authBlock.amount ?? data.amount ?? 0;
+      const refundsList = Array.isArray(data.refunds) ? data.refunds : Array.isArray(authBlock.refunds) ? authBlock.refunds : undefined;
+
       return {
-        success: response.ok,
+        success: response.ok && returnCode !== '78',
         provider: 'rede',
-        environment: this.config.environment,
-        transactionId: tid,
-        status: response.ok ? 'Refunded' : 'Error',
-        amount: amount || 0,
-        returnCode: data.returnCode,
-        returnMessage: data.returnMessage || (response.ok ? 'Estorno realizado' : 'Falha no estorno'),
+        environment: cfg.environment,
+        transactionId: authBlock.tid || data.tid || tid,
+        authorizationCode: authBlock.authorizationCode || data.authorizationCode || data.brand?.authorizationCode,
+        nsu: authBlock.nsu || data.nsu ? String(authBlock.nsu || data.nsu) : undefined,
+        status: response.ok && returnCode !== '78'
+          ? normalizeRedeStatus(authBlock.status ?? data.status, returnCode, refundsList)
+          : 'Error',
+        amount: Number(rawAmount) ? Number(rawAmount) / 100 : 0,
+        returnCode,
+        returnMessage: authBlock.returnMessage || data.returnMessage || (response.ok ? 'Consulta concluída.' : `Falha ao consultar transação (HTTP ${response.status}).`),
+        errorCode: response.ok && returnCode !== '78'
+          ? undefined
+          : response.status === 401 || response.status === 403
+            ? 'REDE_AUTH_FAILED'
+            : 'REDE_COMMUNICATION_ERROR',
+        httpStatus: response.status,
         rawResponse: data,
       };
     } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_COMMUNICATION_ERROR', err?.message || 'Erro ao consultar transação na Rede');
       return {
         success: false,
         provider: 'rede',
-        environment: this.config.environment,
+        environment: cfg.environment,
         transactionId: tid,
         status: 'Error',
-        amount: amount || 0,
-        returnMessage: err.message || 'Erro ao estornar na Rede',
+        amount: 0,
+        errorCode: gatewayErr.code,
+        returnMessage: gatewayErr.message,
       };
     }
   }
 
   /**
-   * Testa a conectividade com o Sandbox da Rede
+   * Consulta transação na API e.Rede v2 por `reference` (GET /v2/transactions?reference={reference}).
+   * Contrato oficial e.Rede v2:
+   *  - HTTP 200 com `authorization` / `tid`: transação encontrada (`found: true`).
+   *  - HTTP 404 ou `returnCode: '78'` ("Transaction does not exist"): confirmadamente inexistente (`notFound: true`).
+   *  - Falhas de OAuth, timeout ou 5xx: resultado desconhecido (`found: false, notFound: false`) — nunca assumir inexistência!
    */
-  public async testConnection(): Promise<{
-    success: boolean;
-    environment: 'sandbox' | 'production';
-    message: string;
-    details?: Record<string, any>;
-  }> {
+  public async getTransactionByReference(reference: string): Promise<RedeReferenceLookupResult> {
+    const cfg = this.readEnvConfig();
+    const sanitizedRef = sanitizeReferenceInput(reference);
+
+    if (!sanitizedRef) {
+      return {
+        found: false,
+        notFound: false,
+        environment: cfg.environment,
+        reference: '',
+        errorCode: 'INVALID_TRANSACTION_REQUEST',
+        returnMessage: 'Reference da transação é obrigatória para consulta na Rede.',
+      };
+    }
+
+    let authResult: { accessToken: string };
     try {
-      const token = await this.getAccessToken();
-      const hasRealKeys = Boolean(this.config.clientId && this.config.clientSecret);
+      authResult = await this.getAccessToken();
+    } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_AUTH_FAILED', err?.message || 'Erro ao autenticar na Rede');
+      return {
+        found: false,
+        notFound: false,
+        environment: cfg.environment,
+        reference: sanitizedRef,
+        errorCode: gatewayErr.code,
+        httpStatus: gatewayErr.httpStatus,
+        returnMessage: gatewayErr.message,
+      };
+    }
+
+    try {
+      const response = await this.fetchWithTimeout(
+        `${this.getBaseUrl(cfg.environment)}/transactions?reference=${encodeURIComponent(sanitizedRef)}`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${authResult.accessToken}`,
+            'Transaction-Response': 'brand-return-opened',
+          },
+        }
+      );
+
+      if (response.status === 401 || response.status === 403) {
+        this.cachedToken = null;
+        const data = await this.parseJsonSafely(response);
+        return {
+          found: false,
+          notFound: false,
+          environment: cfg.environment,
+          reference: sanitizedRef,
+          errorCode: 'REDE_AUTH_FAILED',
+          httpStatus: response.status,
+          returnCode: data.returnCode !== undefined ? String(data.returnCode) : undefined,
+          returnMessage: data.returnMessage || `Token OAuth rejeitado ao consultar reference (HTTP ${response.status}).`,
+        };
+      }
+
+      const data = await this.parseJsonSafely(response);
+      const authBlock = data.authorization && typeof data.authorization === 'object' ? data.authorization : data;
+      const returnCode = authBlock.returnCode !== undefined
+        ? String(authBlock.returnCode)
+        : data.returnCode !== undefined
+          ? String(data.returnCode)
+          : undefined;
+      const returnMessage = authBlock.returnMessage || data.returnMessage;
+
+      // Código oficial e.Rede 78 (ou HTTP 404): transação confirmadamente inexistente
+      if (response.status === 404 || returnCode === '78') {
+        return {
+          found: false,
+          notFound: true,
+          environment: cfg.environment,
+          reference: sanitizedRef,
+          returnCode: returnCode || '78',
+          returnMessage: returnMessage || 'Transação não encontrada na Rede para esta referência.',
+          httpStatus: response.status,
+        };
+      }
+
+      if (!response.ok) {
+        return {
+          found: false,
+          notFound: false,
+          environment: cfg.environment,
+          reference: sanitizedRef,
+          returnCode,
+          returnMessage: returnMessage || `Falha ao consultar transação por referência (HTTP ${response.status}).`,
+          errorCode: 'REDE_COMMUNICATION_ERROR',
+          httpStatus: response.status,
+        };
+      }
+
+      const tid = String(authBlock.tid || data.tid || '').trim();
+      const rawAmount = authBlock.amount ?? data.amount ?? 0;
+      const refundsList = Array.isArray(data.refunds) ? data.refunds : Array.isArray(authBlock.refunds) ? authBlock.refunds : undefined;
+      const normalizedStatus = normalizeRedeStatus(authBlock.status ?? data.status, returnCode, refundsList);
+
+      const transaction: RedeTransactionResult = {
+        success: normalizedStatus === 'Approved',
+        provider: 'rede',
+        environment: cfg.environment,
+        transactionId: tid,
+        authorizationCode: authBlock.authorizationCode || data.authorizationCode || data.brand?.authorizationCode,
+        nsu: authBlock.nsu || data.nsu ? String(authBlock.nsu || data.nsu) : undefined,
+        status: normalizedStatus,
+        amount: Number(rawAmount) ? Number(rawAmount) / 100 : 0,
+        returnCode,
+        returnMessage: returnMessage || 'Transação localizada na Rede.',
+        httpStatus: response.status,
+        rawResponse: data,
+      };
 
       return {
-        success: true,
-        environment: this.config.environment,
-        message: hasRealKeys 
-          ? 'Conexão com a Rede e autenticação OAuth 2.0 validadas com sucesso!'
-          : 'Conexão com o ambiente Sandbox simulada e validada com sucesso (pronto para receber credenciais de produção).',
-        details: {
-          merchantId: this.config.merchantId,
-          hasRealKeys,
-          tokenPreview: `${token.slice(0, 8)}...`,
-          checkedAt: new Date().toISOString(),
-        }
+        found: true,
+        notFound: false,
+        environment: cfg.environment,
+        reference: sanitizedRef,
+        transaction,
+        returnCode,
+        returnMessage: transaction.returnMessage,
+        httpStatus: response.status,
       };
     } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_COMMUNICATION_ERROR', err?.message || 'Erro ao consultar transação por referência na Rede');
+      return {
+        found: false,
+        notFound: false,
+        environment: cfg.environment,
+        reference: sanitizedRef,
+        errorCode: gatewayErr.code,
+        httpStatus: gatewayErr.httpStatus,
+        returnMessage: gatewayErr.message,
+      };
+    }
+  }
+
+  /**
+   * Estorna ou cancela uma transação na API e.Rede v2 (POST /v2/transactions/{tid}/refunds)
+   * Códigos oficiais e.Rede:
+   *  - 359: estorno concluído de forma síncrona (Refunded)
+   *  - 360: solicitação de estorno aceita em processamento D+1 (Pending)
+   *  - 00:  sucesso genérico (Refunded)
+   */
+  public async refundTransaction(tid: string, amount?: number): Promise<RedeTransactionResult> {
+    const cfg = this.readEnvConfig();
+    if (!tid || !tid.trim()) {
       return {
         success: false,
-        environment: this.config.environment,
-        message: `Falha no teste de conexão: ${err.message}`,
+        provider: 'rede',
+        environment: cfg.environment,
+        transactionId: '',
+        status: 'Error',
+        amount: amount || 0,
+        errorCode: 'INVALID_TRANSACTION_REQUEST',
+        returnMessage: 'TID da transação é obrigatório para estorno.',
+      };
+    }
+
+    let authResult: { accessToken: string };
+    try {
+      authResult = await this.getAccessToken();
+    } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_AUTH_FAILED', err?.message || 'Erro ao autenticar na Rede');
+      return {
+        success: false,
+        provider: 'rede',
+        environment: cfg.environment,
+        transactionId: tid,
+        status: 'Error',
+        amount: amount || 0,
+        errorCode: gatewayErr.code,
+        httpStatus: gatewayErr.httpStatus,
+        returnMessage: gatewayErr.message,
+      };
+    }
+
+    try {
+      const bodyPayload = amount !== undefined ? { amount: Math.round(amount * 100) } : {};
+      const response = await this.fetchWithTimeout(
+        `${this.getBaseUrl(cfg.environment)}/transactions/${encodeURIComponent(tid.trim())}/refunds`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${authResult.accessToken}`,
+            'Transaction-Response': 'brand-return-opened',
+          },
+          body: JSON.stringify(bodyPayload),
+        }
+      );
+
+      if (response.status === 401 || response.status === 403) {
+        this.cachedToken = null;
+      }
+
+      const data = await this.parseJsonSafely(response);
+      const returnCode = data.returnCode !== undefined ? String(data.returnCode) : undefined;
+      const isImmediateRefund = response.ok && (returnCode === '359' || returnCode === '00');
+      const isQueuedRefund = response.ok && returnCode === '360';
+      const refundSuccess = isImmediateRefund || isQueuedRefund;
+
+      return {
+        success: refundSuccess,
+        provider: 'rede',
+        environment: cfg.environment,
+        transactionId: data.tid || tid,
+        refundId: data.refundId ? String(data.refundId) : undefined,
+        nsu: data.nsu ? String(data.nsu) : undefined,
+        status: isImmediateRefund ? 'Refunded' : isQueuedRefund ? 'Pending' : 'Error',
+        amount: amount || (data.amount ? Number(data.amount) / 100 : 0),
+        returnCode,
+        returnMessage:
+          data.returnMessage ||
+          (isImmediateRefund
+            ? 'Estorno concluído com sucesso na Rede.'
+            : isQueuedRefund
+              ? 'Solicitação de estorno aceita pela Rede (processamento assíncrono).'
+              : `Falha ao estornar transação na Rede (HTTP ${response.status}).`),
+        errorCode: refundSuccess
+          ? undefined
+          : response.status === 401 || response.status === 403
+            ? 'REDE_AUTH_FAILED'
+            : 'REDE_COMMUNICATION_ERROR',
+        httpStatus: response.status,
+        rawResponse: data,
+      };
+    } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_COMMUNICATION_ERROR', err?.message || 'Erro ao estornar na Rede');
+      return {
+        success: false,
+        provider: 'rede',
+        environment: cfg.environment,
+        transactionId: tid,
+        status: 'Error',
+        amount: amount || 0,
+        errorCode: gatewayErr.code,
+        returnMessage: gatewayErr.message,
+      };
+    }
+  }
+
+  /**
+   * Testa a autenticação OAuth 2.0 real com a Rede (forçando nova requisição sem cache).
+   * Nunca retorna falso positivo quando credenciais estão ausentes ou inválidas.
+   */
+  public async testConnection(): Promise<RedeConnectionTestResult> {
+    const summary = this.getConfigSummary();
+    const checkedAt = new Date().toISOString();
+
+    if (!summary.clientIdConfigured || !summary.clientSecretConfigured) {
+      return {
+        success: false,
+        authenticated: false,
+        mode: 'unconfigured',
+        environment: summary.environment,
+        code: 'REDE_CREDENTIALS_MISSING',
+        message:
+          'Credenciais OAuth 2.0 não configuradas nas variáveis de ambiente do servidor (REDE_CLIENT_ID e REDE_CLIENT_SECRET). Nenhuma simulação foi executada.',
+        details: {
+          configSource: 'environment_variables',
+          merchantIdConfigured: summary.merchantIdConfigured,
+          clientIdConfigured: summary.clientIdConfigured,
+          clientSecretConfigured: summary.clientSecretConfigured,
+          authUrl: summary.authBaseUrl,
+          apiBaseUrl: summary.apiBaseUrl,
+          checkedAt,
+        },
+      };
+    }
+
+    try {
+      const auth = await this.getAccessToken({ forceRefresh: true });
+      return {
+        success: true,
+        authenticated: true,
+        mode: 'real_oauth',
+        environment: auth.environment,
+        code: 'OK',
+        message: `Autenticação OAuth 2.0 real validada com sucesso na Rede (${auth.environment}).`,
+        details: {
+          configSource: 'environment_variables',
+          merchantIdConfigured: summary.merchantIdConfigured,
+          clientIdConfigured: summary.clientIdConfigured,
+          clientSecretConfigured: summary.clientSecretConfigured,
+          authUrl: summary.authBaseUrl,
+          apiBaseUrl: summary.apiBaseUrl,
+          expiresInSeconds: auth.expiresInSeconds,
+          checkedAt,
+        },
+      };
+    } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_COMMUNICATION_ERROR', err?.message || 'Erro desconhecido no teste de conexão.');
+      return {
+        success: false,
+        authenticated: false,
+        mode: 'real_oauth',
+        environment: summary.environment,
+        code: gatewayErr.code,
+        message: gatewayErr.message,
+        details: {
+          configSource: 'environment_variables',
+          merchantIdConfigured: summary.merchantIdConfigured,
+          clientIdConfigured: summary.clientIdConfigured,
+          clientSecretConfigured: summary.clientSecretConfigured,
+          authUrl: summary.authBaseUrl,
+          apiBaseUrl: summary.apiBaseUrl,
+          httpStatus: gatewayErr.httpStatus,
+          checkedAt,
+        },
       };
     }
   }

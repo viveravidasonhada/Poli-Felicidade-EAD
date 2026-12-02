@@ -53,6 +53,8 @@ const IN_MEMORY_AUDIT_LOGS: AuditLog[] = [
   }
 ];
 
+let lastInMemoryAuditId = 100;
+
 export async function logAuditEvent(
   sb: any,
   params: {
@@ -64,8 +66,9 @@ export async function logAuditEvent(
     ipAddress?: string;
   }
 ): Promise<AuditLog> {
+  lastInMemoryAuditId = Math.max(Date.now(), lastInMemoryAuditId + 1);
   const newLog: AuditLog = {
-    id: Date.now(),
+    id: lastInMemoryAuditId,
     actor_id: params.actor?.id || null,
     actor_name: params.actor?.name || 'Sistema',
     actor_email: params.actor?.email || 'system@polifelicidade.com.br',

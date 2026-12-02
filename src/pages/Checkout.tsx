@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import {
   ShieldCheck,
@@ -18,6 +18,15 @@ import { motion } from 'motion/react';
 import { User } from '../App';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch, getStoredAuthToken } from '../lib/api';
+import {
+  clearSensitiveCardFields,
+  createSubmitGuard,
+  DEFAULT_FAIL_CLOSED_CAPABILITIES,
+  executeProtectedCardSubmit,
+  filterEnabledPaymentMethods,
+  type CheckoutCardFormData,
+  type PaymentCapabilities,
+} from '../lib/checkoutCardSecurity';
 import { Offer, CommercialPaymentMethod } from '../types/ecosystem';
 
 export default function Checkout({ user, onLogin }: { user: User | null; onLogin: (u: User) => void }) {
@@ -35,6 +44,10 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
   const [processing, setProcessing] = useState(false);
   const [confirmingPix, setConfirmingPix] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<CommercialPaymentMethod>('credit_card');
+  const [paymentCapabilities, setPaymentCapabilities] = useState<PaymentCapabilities>(
+    DEFAULT_FAIL_CLOSED_CAPABILITIES
+  );
+  const submitGuardRef = useRef(createSubmitGuard());
 
   // Coupon state
   const [couponInput, setCouponInput] = useState('');
@@ -49,13 +62,13 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
     password: '',
   });
 
-  // Credit card state
-  const [cardData, setCardData] = useState({
-    cardNumber: '4444 4444 4444 4444',
-    cardHolderName: user?.name || 'Mariana Silva',
-    expirationMonth: '12',
-    expirationYear: '2028',
-    securityCode: '123',
+  // Credit card state (nunca pré-preencher dados fictícios de cartão)
+  const [cardData, setCardData] = useState<CheckoutCardFormData>({
+    cardNumber: '',
+    cardHolderName: user?.name || '',
+    expirationMonth: '',
+    expirationYear: '',
+    securityCode: '',
     installments: 1,
   });
 
@@ -66,11 +79,8 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
   // Success state
   const [successResult, setSuccessResult] = useState<any | null>(null);
 
-  const syncPaymentRulesForOffer = (offer: Offer | null) => {
-    const accepted: CommercialPaymentMethod[] =
-      Array.isArray(offer?.accepted_payment_methods) && offer!.accepted_payment_methods.length > 0
-        ? offer!.accepted_payment_methods
-        : ['credit_card', 'pix'];
+  const syncPaymentRulesForOffer = (offer: Offer | null, caps: PaymentCapabilities = paymentCapabilities) => {
+    const accepted = filterEnabledPaymentMethods(offer?.accepted_payment_methods, caps);
     setPaymentMethod(prev => (accepted.includes(prev) ? prev : accepted[0]));
 
     const allowCash = offer?.allow_cash_payment !== false;
@@ -81,6 +91,27 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
       return { ...prev, installments: nextInst };
     });
   };
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<PaymentCapabilities>('/api/checkout/payment-capabilities')
+      .then(caps => {
+        if (!active || !caps) return;
+        setPaymentCapabilities(caps);
+        if (!caps.pix) {
+          setPaymentMethod('credit_card');
+          setPixResult(null);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setPaymentCapabilities(DEFAULT_FAIL_CLOSED_CAPABILITIES);
+        setPaymentMethod('credit_card');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -213,12 +244,22 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
     syncPaymentRulesForOffer(offer);
   };
 
-  const acceptedMethods: CommercialPaymentMethod[] = useMemo(() => {
+  const offerOffersPix = useMemo(() => {
     if (Array.isArray(selectedOffer?.accepted_payment_methods) && selectedOffer!.accepted_payment_methods.length > 0) {
-      return selectedOffer!.accepted_payment_methods;
+      return selectedOffer!.accepted_payment_methods.includes('pix');
     }
-    return ['credit_card', 'pix'];
+    return true;
   }, [selectedOffer]);
+
+  const acceptedMethods: CommercialPaymentMethod[] = useMemo(() => {
+    return filterEnabledPaymentMethods(selectedOffer?.accepted_payment_methods, paymentCapabilities);
+  }, [selectedOffer, paymentCapabilities]);
+
+  useEffect(() => {
+    if (!acceptedMethods.includes(paymentMethod)) {
+      setPaymentMethod(acceptedMethods[0] || 'credit_card');
+    }
+  }, [acceptedMethods, paymentMethod]);
 
   const allowCashPayment = selectedOffer?.allow_cash_payment !== false;
   const maxInstallments = Math.max(1, Number(selectedOffer?.max_installments || 12));
@@ -300,80 +341,95 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
 
   const handlePurchase = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (processing) return;
-    setProcessing(true);
-    setCheckoutError('');
+    if (processing || submitGuardRef.current.isLocked()) return;
 
-    try {
-      let activeUser = user;
-      let activeToken = getStoredAuthToken();
+    const submittedMethod: CommercialPaymentMethod =
+      paymentMethod === 'pix' && !paymentCapabilities.pix ? 'credit_card' : paymentMethod;
+    const cardPayloadSnapshot: CheckoutCardFormData | undefined =
+      submittedMethod === 'credit_card' ? { ...cardData } : undefined;
 
-      if (!activeUser) {
-        if (!formData.email || !formData.password) {
-          throw new Error('Preencha seu nome, e-mail e senha para criar sua conta e prosseguir com a compra.');
+    await executeProtectedCardSubmit({
+      guard: submitGuardRef.current,
+      isCreditCard: submittedMethod === 'credit_card',
+      onClearSensitiveFields: () => {
+        setCardData(prev => clearSensitiveCardFields(prev));
+      },
+      run: async () => {
+        setProcessing(true);
+        setCheckoutError('');
+
+        try {
+          let activeUser = user;
+          let activeToken = getStoredAuthToken();
+
+          if (!activeUser) {
+            if (!formData.email || !formData.password) {
+              throw new Error('Preencha seu nome, e-mail e senha para criar sua conta e prosseguir com a compra.');
+            }
+            const regResult = await registerFree(
+              formData.name || formData.email.split('@')[0],
+              formData.email,
+              formData.password
+            );
+            if (regResult.success && regResult.user) {
+              activeUser = regResult.user;
+              onLogin(regResult.user);
+              activeToken = getStoredAuthToken();
+            } else if (regResult.needsEmailConfirmation) {
+              throw new Error(
+                regResult.message ||
+                  'Confirme o link enviado para o seu e-mail e faça login para concluir a compra.'
+              );
+            } else {
+              throw new Error(regResult.error || 'Falha no cadastro da aluna');
+            }
+          }
+
+          if (!activeUser) throw new Error('Usuária não identificada');
+
+          const authHeaders: Record<string, string> = {};
+          if (activeToken) {
+            authHeaders['Authorization'] = `Bearer ${activeToken}`;
+          }
+
+          const orderData = await apiFetch<any>('/api/checkout/create-order', {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({
+              offerId: selectedOffer?.id,
+              productId: product?.id,
+              couponCode: appliedCoupon?.coupon?.code || null,
+              paymentMethod: submittedMethod,
+              installments: submittedMethod === 'pix' ? 1 : cardPayloadSnapshot?.installments || 1,
+            }),
+          });
+
+          const payData = await apiFetch<any>('/api/checkout/pay', {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({
+              orderId: orderData.id,
+              paymentMethod: submittedMethod,
+              cardData: cardPayloadSnapshot,
+              customerData: {
+                name: activeUser.name,
+                email: activeUser.email,
+              },
+            }),
+          });
+
+          if (submittedMethod === 'pix' && payData.status === 'pending') {
+            setPixResult(payData);
+          } else {
+            setSuccessResult(payData);
+          }
+        } catch (err: any) {
+          setCheckoutError(err?.message || 'Não foi possível concluir o pagamento. Verifique seus dados.');
+        } finally {
+          setProcessing(false);
         }
-        const regResult = await registerFree(
-          formData.name || formData.email.split('@')[0],
-          formData.email,
-          formData.password
-        );
-        if (regResult.success && regResult.user) {
-          activeUser = regResult.user;
-          onLogin(regResult.user);
-          activeToken = getStoredAuthToken();
-        } else if (regResult.needsEmailConfirmation) {
-          throw new Error(
-            regResult.message ||
-              'Confirme o link enviado para o seu e-mail e faça login para concluir a compra.'
-          );
-        } else {
-          throw new Error(regResult.error || 'Falha no cadastro da aluna');
-        }
-      }
-
-      if (!activeUser) throw new Error('Usuária não identificada');
-
-      const authHeaders: Record<string, string> = {};
-      if (activeToken) {
-        authHeaders['Authorization'] = `Bearer ${activeToken}`;
-      }
-
-      const orderData = await apiFetch<any>('/api/checkout/create-order', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
-          offerId: selectedOffer?.id,
-          productId: product?.id,
-          couponCode: appliedCoupon?.coupon?.code || null,
-          paymentMethod,
-          installments: paymentMethod === 'pix' ? 1 : cardData.installments,
-        }),
-      });
-
-      const payData = await apiFetch<any>('/api/checkout/pay', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
-          orderId: orderData.id,
-          paymentMethod,
-          cardData: paymentMethod === 'credit_card' ? cardData : undefined,
-          customerData: {
-            name: activeUser.name,
-            email: activeUser.email,
-          },
-        }),
-      });
-
-      if (paymentMethod === 'pix' && payData.status === 'pending') {
-        setPixResult(payData);
-      } else {
-        setSuccessResult(payData);
-      }
-    } catch (err: any) {
-      setCheckoutError(err?.message || 'Não foi possível concluir o pagamento. Verifique seus dados.');
-    } finally {
-      setProcessing(false);
-    }
+      },
+    });
   };
 
   if (loading) {
@@ -420,7 +476,11 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
           </span>
         </Link>
         <div className="flex items-center gap-2 text-slate-500 text-xs font-bold uppercase tracking-widest">
-          <span className="hidden sm:inline">Checkout Seguro · Rede Sandbox</span>
+          <span className="hidden sm:inline">
+            {paymentCapabilities.environment === 'production'
+              ? 'Checkout Seguro · e.Rede'
+              : 'Checkout Seguro · Rede Sandbox'}
+          </span>
           <ShieldCheck size={18} className="text-emerald-600" />
         </div>
       </header>
@@ -632,7 +692,7 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                       </button>
                     )}
 
-                    {acceptedMethods.includes('pix') && (
+                    {acceptedMethods.includes('pix') && paymentCapabilities.pix && (
                       <button
                         type="button"
                         onClick={() => setPaymentMethod('pix')}
@@ -654,6 +714,13 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                     )}
                   </div>
 
+                  {offerOffersPix && !paymentCapabilities.pix && (
+                    <div className="px-4 py-3 rounded-2xl bg-slate-50 border border-slate-200 text-slate-600 text-xs">
+                      {paymentCapabilities.pix_unavailable_reason ||
+                        'Pagamento via PIX indisponível no momento. Conclua sua matrícula com Cartão de Crédito.'}
+                    </div>
+                  )}
+
                   {paymentMethod === 'credit_card' ? (
                     <div className="space-y-4 p-6 bg-slate-50 rounded-3xl border border-slate-200">
                       <div>
@@ -662,6 +729,9 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                         </label>
                         <input
                           type="text"
+                          inputMode="numeric"
+                          autoComplete="cc-number"
+                          placeholder="0000 0000 0000 0000"
                           value={cardData.cardNumber}
                           onChange={e => setCardData({ ...cardData, cardNumber: e.target.value })}
                           className="w-full px-4 py-3 bg-white border border-slate-200 rounded-2xl outline-none font-mono text-sm tabular-nums"
@@ -675,6 +745,8 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                           </label>
                           <input
                             type="text"
+                            autoComplete="cc-name"
+                            placeholder="Como impresso no cartão"
                             value={cardData.cardHolderName}
                             onChange={e => setCardData({ ...cardData, cardHolderName: e.target.value })}
                             className="w-full px-4 py-3 bg-white border border-slate-200 rounded-2xl outline-none font-medium text-sm"
@@ -688,6 +760,9 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                             </label>
                             <input
                               type="text"
+                              inputMode="numeric"
+                              autoComplete="cc-exp-month"
+                              placeholder="MM"
                               maxLength={2}
                               value={cardData.expirationMonth}
                               onChange={e => setCardData({ ...cardData, expirationMonth: e.target.value })}
@@ -700,6 +775,9 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                             </label>
                             <input
                               type="text"
+                              inputMode="numeric"
+                              autoComplete="cc-exp-year"
+                              placeholder="AAAA"
                               maxLength={4}
                               value={cardData.expirationYear}
                               onChange={e => setCardData({ ...cardData, expirationYear: e.target.value })}
@@ -712,6 +790,9 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                             </label>
                             <input
                               type="text"
+                              inputMode="numeric"
+                              autoComplete="cc-csc"
+                              placeholder="123"
                               maxLength={4}
                               value={cardData.securityCode}
                               onChange={e => setCardData({ ...cardData, securityCode: e.target.value })}
@@ -775,16 +856,18 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                             </div>
                           </div>
 
-                          <div className="pt-3 border-t border-slate-200">
-                            <button
-                              type="button"
-                              onClick={handleConfirmSandboxPix}
-                              disabled={confirmingPix}
-                              className="w-full py-3.5 px-5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl text-xs font-bold font-display transition-all shadow-sm disabled:opacity-50"
-                            >
-                              {confirmingPix ? 'Confirmando pagamento...' : 'Já paguei o PIX (Confirmar no Sandbox)'}
-                            </button>
-                          </div>
+                          {paymentCapabilities.pix_sandbox_confirmation && (
+                            <div className="pt-3 border-t border-slate-200">
+                              <button
+                                type="button"
+                                onClick={handleConfirmSandboxPix}
+                                disabled={confirmingPix}
+                                className="w-full py-3.5 px-5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl text-xs font-bold font-display transition-all shadow-sm disabled:opacity-50"
+                              >
+                                {confirmingPix ? 'Confirmando pagamento...' : 'Já paguei o PIX (Confirmar no Sandbox)'}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <div className="py-6 space-y-2">

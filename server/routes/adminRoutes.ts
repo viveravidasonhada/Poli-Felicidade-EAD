@@ -17,7 +17,12 @@
  */
 
 import { Router, Request, Response } from 'express';
-import { redeService } from '../services/payment/rede.js';
+import { redeService as defaultRedeService, type RedePaymentService } from '../services/payment/rede.js';
+import {
+  defaultIdempotencyService,
+  type PaymentIdempotencyService,
+} from '../services/payment/idempotency.js';
+import { listPendingReconciliations } from '../services/payment/reconciliation.js';
 import {
   SEED_PRODUCTS,
   SEED_OFFERS,
@@ -40,8 +45,19 @@ import { IN_MEMORY_USERS, toSafeUser } from '../services/authService.js';
 import { logAuditEvent, getInMemoryAuditLogs } from '../services/audit.js';
 import { pedagogicalStore } from '../services/pedagogicalStore.js';
 
-export function createAdminRouter(getSupabase: () => any, _SEED_EXPERIENCES_LEGACY: any[], requireAdmin: any, requireTeacherOrAdmin: any) {
+export function createAdminRouter(
+  getSupabase: () => any,
+  _SEED_EXPERIENCES_LEGACY: any[],
+  requireAdmin: any,
+  requireTeacherOrAdmin: any,
+  options?: {
+    redeService?: RedePaymentService;
+    idempotencyService?: PaymentIdempotencyService;
+  }
+) {
   const router = Router();
+  const redeService = options?.redeService || defaultRedeService;
+  const idempotencyService = options?.idempotencyService || defaultIdempotencyService;
 
   // ============================================================================
   // 1. VISÃO GERAL & MÉTRICAS DA CENTRAL
@@ -2500,30 +2516,19 @@ export function createAdminRouter(getSupabase: () => any, _SEED_EXPERIENCES_LEGA
   });
 
   // ============================================================================
-  // 9. CONFIGURAÇÕES DA REDE / e.Rede (SANDBOX & OAUTH 2.0)
+  // 9. CONFIGURAÇÕES DA REDE / e.Rede (SOMENTE LEITURA — VARIÁVEIS DE AMBIENTE)
   // ============================================================================
-  router.get('/settings/rede', requireAdmin, async (req: Request, res: Response) => {
+  router.get('/settings/rede', requireAdmin, async (_req: Request, res: Response) => {
     res.json(redeService.getConfigSummary());
   });
 
-  router.put('/settings/rede', requireAdmin, async (req: Request, res: Response) => {
-    const { environment, merchantId, clientId, clientSecret } = req.body;
-    redeService.updateConfig({
-      environment,
-      merchantId,
-      clientId,
-      clientSecret: clientSecret || undefined,
+  router.put('/settings/rede', requireAdmin, async (_req: Request, res: Response) => {
+    return res.status(405).json({
+      error:
+        'As credenciais da Rede são gerenciadas exclusivamente pelas variáveis de ambiente do servidor (Vercel → Project → Settings → Environment Variables) e não podem ser alteradas pelo painel administrativo.',
+      code: 'CONFIG_MANAGED_BY_ENV',
+      summary: redeService.getConfigSummary(),
     });
-
-    await logAuditEvent(getSupabase(), {
-      actor: req.user,
-      action: 'GATEWAY_CONFIG_UPDATE',
-      entityType: 'payment_gateway',
-      entityId: 'rede',
-      details: { environment, merchantId, clientId_preview: clientId ? `${clientId.slice(0, 4)}...` : 'none' }
-    });
-
-    res.json({ success: true, message: 'Configurações da Rede atualizadas com sucesso!', summary: redeService.getConfigSummary() });
   });
 
   router.post('/settings/rede/test-connection', requireAdmin, async (req: Request, res: Response) => {
@@ -2534,10 +2539,39 @@ export function createAdminRouter(getSupabase: () => any, _SEED_EXPERIENCES_LEGA
       action: 'GATEWAY_CONNECTION_TEST',
       entityType: 'payment_gateway',
       entityId: 'rede',
-      details: testResult
+      details: {
+        success: testResult.success,
+        authenticated: testResult.authenticated,
+        mode: testResult.mode,
+        environment: testResult.environment,
+        code: testResult.code,
+        checkedAt: testResult.details.checkedAt,
+      },
     });
 
     res.json(testResult);
+  });
+
+  // Endpoint temporário de diagnóstico real da infraestrutura Upstash Redis (Fase 1.5).
+  // Protegido estritamente por requireAdmin; não lê nem altera pedidos, pagamentos,
+  // usuárias ou qualquer tabela do banco de dados e nunca expõe URLs/tokens/segredos.
+  router.post('/diagnostics/upstash', requireAdmin, async (_req: Request, res: Response) => {
+    try {
+      const redeEnv = redeService.getConfigSummary().environment;
+      const report = await idempotencyService.runUpstashDiagnostics(redeEnv);
+      res.status(200).json(report);
+    } catch (err: any) {
+      res.status(500).json({
+        ok: false,
+        code: 'UPSTASH_DIAGNOSTIC_FAILED',
+        mode: 'unconfigured',
+        message: 'Falha inesperada ao executar o diagnóstico do Upstash Redis.',
+        durationMs: 0,
+        checkedAt: new Date().toISOString(),
+        steps: [],
+        cleanupConfirmed: false,
+      });
+    }
   });
 
   // ============================================================================
@@ -2612,6 +2646,21 @@ export function createAdminRouter(getSupabase: () => any, _SEED_EXPERIENCES_LEGA
       return res.json(buildReport(IN_MEMORY_ORDERS, IN_MEMORY_ACCESS_GRANTS, SEED_PRODUCTS));
     } catch (err: any) {
       res.status(err?.statusCode || 500).json({ error: err.message || 'Erro ao gerar relatórios' });
+    }
+  });
+
+  router.get('/payments/reconciliation-pending', requireAdmin, async (_req: Request, res: Response) => {
+    try {
+      const sb = getSupabase();
+      const summary = await listPendingReconciliations(sb);
+      res.json({
+        ...summary,
+        checked_at: new Date().toISOString(),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 500).json({
+        error: err?.message || 'Erro ao consultar pendências de conciliação de pagamentos',
+      });
     }
   });
 

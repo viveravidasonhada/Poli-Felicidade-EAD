@@ -19,6 +19,7 @@ import { SEED_EXPERIENCES } from './services/seedExperiences.js';
 import { pedagogicalStore } from './services/pedagogicalStore.js';
 import { getSupabase as defaultGetSupabase, initSupabaseClient } from './services/supabaseClient.js';
 import { resolveSupabaseAuthUser, type UserRole } from './services/userSync.js';
+import { redeService } from './services/payment/rede.js';
 
 export interface AuthenticatedUser {
   id: number;
@@ -218,6 +219,59 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
       next();
     });
   };
+
+  /**
+   * Restrição opcional de pré-lançamento controlada exclusivamente por variáveis
+   * de servidor (HOMOLOGATION_ACCESS_RESTRICTED=true e opcionalmente HOMOLOGATION_ALLOWED_EMAILS).
+   * Nunca remove autenticação nem cria atalhos administrativos.
+   */
+  const isHomologationRestricted = () =>
+    (process.env.HOMOLOGATION_ACCESS_RESTRICTED || '').trim().toLowerCase() === 'true';
+
+  const getHomologationAllowedEmails = (): string[] =>
+    (process.env.HOMOLOGATION_ALLOWED_EMAILS || '')
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean);
+
+  const requireHomologationAccess = (req: Request, res: Response, next: NextFunction) => {
+    if (!isHomologationRestricted()) return next();
+
+    if (!req.user) {
+      if (req.authError) {
+        return res.status(req.authError.status).json({
+          error: req.authError.error,
+          code: req.authError.code,
+        });
+      }
+      return res.status(401).json({
+        error: 'Plataforma em ambiente de homologação restrito. Faça login com uma conta autorizada.',
+        code: 'HOMOLOGATION_AUTH_REQUIRED',
+      });
+    }
+
+    const allowlist = getHomologationAllowedEmails();
+    if (allowlist.length > 0 && req.user.role !== 'admin' && req.user.role !== 'teacher') {
+      const userEmail = String(req.user.email || '').trim().toLowerCase();
+      if (!allowlist.includes(userEmail)) {
+        return res.status(403).json({
+          error: 'Conta não autorizada durante o período de homologação restrita.',
+          code: 'HOMOLOGATION_ACCESS_RESTRICTED',
+        });
+      }
+    }
+
+    return next();
+  };
+
+  app.get('/api/platform/access-mode', (_req: Request, res: Response) => {
+    const gatewaySummary = redeService.getConfigSummary();
+    res.json({
+      restricted: isHomologationRestricted(),
+      rede_environment: gatewaySummary.environment,
+      is_sandbox: gatewaySummary.isSandbox,
+    });
+  });
 
   // ============================================================================
   // 2. MOTOR DE DIREITOS DE ACESSO (ENTITLEMENTS ENGINE)
@@ -535,7 +589,7 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
   // 4. ROTAS DO ECOSSISTEMA POLI FELICIDADE (CATÁLOGO, ALUNA E CERTIFICADOS)
   // ============================================================================
 
-  app.get('/api/experiences', optionalAuth, async (req, res) => {
+  app.get('/api/experiences', optionalAuth, requireHomologationAccess, async (req, res) => {
     try {
       const sb = getSupabase();
       const { type, access_level, search } = req.query;
@@ -618,7 +672,7 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
     }
   });
 
-  app.get('/api/experiences/:id', optionalAuth, async (req, res) => {
+  app.get('/api/experiences/:id', optionalAuth, requireHomologationAccess, async (req, res) => {
     try {
       const sb = getSupabase();
       const expId = parseInt(req.params.id, 10);
@@ -1169,7 +1223,7 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
   // 5. ROTAS COMPATÍVEIS (CURSOS, PROGRESSO E DÚVIDAS)
   // ============================================================================
 
-  app.get('/api/courses', async (_req, res) => {
+  app.get('/api/courses', optionalAuth, requireHomologationAccess, async (_req, res) => {
     try {
       const sb = getSupabase();
       if (sb) {
@@ -1194,7 +1248,7 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
     }
   });
 
-  app.get('/api/courses/:id', optionalAuth, async (req, res) => {
+  app.get('/api/courses/:id', optionalAuth, requireHomologationAccess, async (req, res) => {
     try {
       const expId = parseInt(req.params.id, 10);
       if (isNaN(expId)) return res.status(400).json({ error: 'ID inválido' });
@@ -1523,9 +1577,23 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
     });
   });
 
-  app.get('/api/lessons/:lessonId/questions', async (req, res) => {
+  app.get('/api/lessons/:lessonId/questions', requireAuth, async (req, res) => {
     try {
       const lessonId = Number(req.params.lessonId);
+      if (!Number.isInteger(lessonId) || lessonId <= 0) {
+        return res.status(400).json({ error: 'ID de aula inválido.' });
+      }
+
+      const accessCheck = await canUserAccessContent(req.user!.id, lessonId, undefined, {
+        allowAdminPreview: true,
+      });
+      if (!accessCheck.hasAccess) {
+        return res.status(403).json({
+          error: 'Você não possui acesso ativo para visualizar as dúvidas desta aula.',
+          code: 'FORBIDDEN',
+        });
+      }
+
       const sb = getSupabase();
 
       if (sb) {
@@ -1582,6 +1650,19 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
       const cleanContent = typeof content === 'string' ? content.trim() : '';
       if (!lessonId || !cleanContent) {
         return res.status(400).json({ error: 'Conteúdo e identificador da aula são obrigatórios.' });
+      }
+
+      const accessCheck = await canUserAccessContent(
+        req.user!.id,
+        lessonId,
+        experience_id ? Number(experience_id) : undefined,
+        { allowAdminPreview: true }
+      );
+      if (!accessCheck.hasAccess) {
+        return res.status(403).json({
+          error: 'Você não possui acesso ativo para enviar dúvidas nesta aula.',
+          code: 'FORBIDDEN',
+        });
       }
 
       const sb = getSupabase();
@@ -1841,7 +1922,12 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
   // ============================================================================
 
   app.use('/api/admin', createAdminRouter(getSupabase, SEED_EXPERIENCES, requireAdmin, requireTeacherOrAdmin));
-  app.use('/api', createCommercialRouter(getSupabase, SEED_EXPERIENCES, optionalAuth, requireAuth));
+  app.use(
+    '/api',
+    createCommercialRouter(getSupabase, SEED_EXPERIENCES, optionalAuth, requireAuth, {
+      homologationGuard: requireHomologationAccess,
+    })
+  );
 
   // Middleware global de tratamento de erros da API (sem expor segredos/tokens)
   app.use((err: any, req: Request, res: Response, _next: NextFunction) => {
