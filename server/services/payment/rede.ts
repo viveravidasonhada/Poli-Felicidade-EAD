@@ -99,6 +99,8 @@ export interface RedeCardPaymentPayload {
 export interface RedePixPaymentPayload {
   orderId: string | number;
   amount: number;
+  reference?: string;
+  expirationMinutes?: number;
   customer: {
     name: string;
     email: string;
@@ -112,18 +114,21 @@ export interface RedeTransactionResult {
   environment: RedeEnvironment;
   isSandbox?: boolean;
   financialMode?: RedeFinancialMode;
+  kind?: 'credit' | 'pix';
   transactionId: string;
   reference?: string;
   authorizationCode?: string;
   nsu?: string;
   refundId?: string;
-  status: 'Approved' | 'Pending' | 'Denied' | 'Refunded' | 'Cancelled' | 'Error';
+  status: 'Approved' | 'Pending' | 'Denied' | 'Refunded' | 'Cancelled' | 'Expired' | 'Error';
   amount: number;
   returnCode?: string;
   returnMessage?: string;
   errorCode?: RedeErrorCode;
   httpStatus?: number;
   requestSent?: boolean;
+  pixTxId?: string;
+  pixE2eId?: string;
   pixQrCode?: string;
   pixQrCodeText?: string;
   pixExpiresAt?: string;
@@ -224,10 +229,54 @@ function sanitizeReferenceInput(reference: string): string {
   return String(reference || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50);
 }
 
+const DEFAULT_PIX_EXPIRATION_MINUTES = 30;
+
+function formatRedePixDateTimeSaoPaulo(date: Date): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+
+  const lookup = (type: string) => parts.find(p => p.type === type)?.value || '00';
+  const hour = lookup('hour') === '24' ? '00' : lookup('hour');
+  return `${lookup('year')}-${lookup('month')}-${lookup('day')}T${hour}:${lookup('minute')}:${lookup('second')}`;
+}
+
+function parseRedePixExpirationToIso(raw: unknown, fallbackDate: Date): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return fallbackDate.toISOString();
+  }
+  const trimmed = raw.trim();
+  const hasOffset = /([zZ]|[+-]\d{2}:\d{2})$/.test(trimmed);
+  const candidate = hasOffset ? trimmed : `${trimmed}-03:00`;
+  const parsed = new Date(candidate);
+  if (Number.isNaN(parsed.getTime())) {
+    return fallbackDate.toISOString();
+  }
+  return parsed.toISOString();
+}
+
+function normalizePixQrImage(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('data:image/') || trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    return trimmed;
+  }
+  return `data:image/png;base64,${trimmed}`;
+}
+
 function normalizeRedeStatus(
   rawStatus: unknown,
   returnCode?: string,
-  refunds?: unknown
+  refunds?: unknown,
+  options?: { isPix?: boolean }
 ): RedeTransactionResult['status'] {
   if (Array.isArray(refunds) && refunds.length > 0) {
     const hasCompletedRefund = refunds.some((r: any) => {
@@ -237,12 +286,28 @@ function normalizeRedeStatus(
     if (hasCompletedRefund) return 'Refunded';
   }
   const normalized = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : '';
-  if (normalized === 'approved') return 'Approved';
-  if (normalized === 'pending') return 'Pending';
-  if (normalized === 'denied') return 'Denied';
-  if (normalized === 'canceled' || normalized === 'cancelled') return 'Cancelled';
-  if (normalized === 'refunded') return 'Refunded';
-  if (returnCode === '00') return 'Approved';
+  if (normalized === 'approved' || normalized === 'paid' || normalized === 'concluded' || normalized === 'settled' || normalized === 'captured') {
+    return 'Approved';
+  }
+  if (normalized === 'pending' || normalized === 'waiting' || normalized === 'waiting_payment' || normalized === 'created') {
+    return 'Pending';
+  }
+  if (normalized === 'expired') {
+    return 'Expired';
+  }
+  if (normalized === 'denied' || normalized === 'declined' || normalized === 'refused' || normalized === 'rejected') {
+    return 'Denied';
+  }
+  if (normalized === 'canceled' || normalized === 'cancelled') {
+    return 'Cancelled';
+  }
+  if (normalized === 'refunded' || normalized === 'devolved' || normalized === 'returned') {
+    return 'Refunded';
+  }
+  // NUNCA promove PIX para Approved apenas pelo returnCode === '00' (criação de QR Code retorna '00' com status Pending)
+  if (!options?.isPix && returnCode === '00') {
+    return 'Approved';
+  }
   return 'Error';
 }
 
@@ -332,21 +397,48 @@ export class RedePaymentService {
   }
 
   /**
-   * PIX oficial na Rede pertence à Fase 2.
-   * Desabilitado de forma segura em TODOS os ambientes (Production, Preview e Development)
-   * enquanto não existir integração oficial com a Rede e confirmação confiável do pagamento.
-   * Mantido estruturalmente para futura ativação controlada na Fase 2.
+   * Habilita PIX oficial e.Rede v2 (OAuth 2.0 via POST /v2/transactions com kind='pix'):
+   *  - Exige credenciais OAuth completas configuradas no servidor.
+   *  - Em produção financeira (REDE_ENVIRONMENT=production) ou deployment Vercel Production,
+   *    exige ativação explícita via REDE_PIX_ENABLED=true para nunca habilitar cobranças reais por acidente.
+   *  - Em Sandbox (development / Vercel preview), fica disponível por padrão salvo REDE_PIX_ENABLED=false.
    */
   public isPixEnabled(): boolean {
-    return false;
+    const env = this.envProvider();
+    const cfg = this.readEnvConfig();
+    const credentialsReady = Boolean(cfg.merchantId && cfg.clientId && cfg.clientSecret);
+    if (!credentialsReady) return false;
+
+    const flag = (env.REDE_PIX_ENABLED || '').trim().toLowerCase();
+    if (flag === 'false' || flag === '0' || flag === 'off' || flag === 'no') {
+      return false;
+    }
+
+    if (cfg.environment === 'production' || this.isVercelProductionDeployment()) {
+      return flag === 'true' || flag === '1' || flag === 'yes' || flag === 'on';
+    }
+
+    return true;
   }
 
   /**
-   * Confirmação manual de PIX simulado desabilitada em TODOS os ambientes.
-   * Preservada apenas como guarda explícita enquanto o PIX oficial não é integrado.
+   * Confirmação manual/simulada de PIX desabilitada definitivamente em TODOS os ambientes.
+   * A liquidação PIX ocorre exclusivamente via webhook oficial ou consulta real na API e.Rede v2.
    */
   public isSandboxPixConfirmationEnabled(): boolean {
     return false;
+  }
+
+  public getPixExpirationMinutes(): number {
+    const raw = Number((this.envProvider().REDE_PIX_EXPIRATION_MINUTES || '').trim());
+    if (Number.isFinite(raw) && raw >= 5 && raw <= 1440) {
+      return Math.trunc(raw);
+    }
+    return DEFAULT_PIX_EXPIRATION_MINUTES;
+  }
+
+  public getWebhookAuthToken(): string {
+    return (this.envProvider().REDE_WEBHOOK_AUTH_TOKEN || '').trim();
   }
 
   public getPaymentCapabilities(): RedePaymentCapabilities {
@@ -354,6 +446,20 @@ export class RedePaymentService {
     const deploymentEnv = this.getDeploymentEnvironment();
     const isSandbox = cfg.environment !== 'production';
     const pixEnabled = this.isPixEnabled();
+    const flag = (this.envProvider().REDE_PIX_ENABLED || '').trim().toLowerCase();
+    const credentialsReady = Boolean(cfg.merchantId && cfg.clientId && cfg.clientSecret);
+
+    let pixUnavailableReason: string | null = null;
+    if (!pixEnabled) {
+      if (!credentialsReady) {
+        pixUnavailableReason = 'Pagamento via PIX indisponível porque as credenciais OAuth 2.0 da Rede não estão configuradas.';
+      } else if (flag === 'false' || flag === '0' || flag === 'off' || flag === 'no') {
+        pixUnavailableReason = 'Pagamento via PIX desabilitado pela configuração do ambiente (REDE_PIX_ENABLED=false).';
+      } else {
+        pixUnavailableReason = 'Pagamento via PIX requer ativação explícita (REDE_PIX_ENABLED=true) neste ambiente. Utilize Cartão de Crédito.';
+      }
+    }
+
     return {
       provider: 'rede',
       environment: cfg.environment,
@@ -363,9 +469,7 @@ export class RedePaymentService {
       credit_card: true,
       pix: pixEnabled,
       pix_sandbox_confirmation: this.isSandboxPixConfirmationEnabled(),
-      pix_unavailable_reason: pixEnabled
-        ? null
-        : 'Pagamento via PIX indisponível no momento enquanto a integração oficial está em implantação. Utilize Cartão de Crédito.',
+      pix_unavailable_reason: pixUnavailableReason,
     };
   }
 
@@ -770,48 +874,241 @@ export class RedePaymentService {
   }
 
   /**
-   * Processa pagamento via PIX.
-   * Fluxo simulado desabilitado definitivamente em TODOS os ambientes (Production,
-   * Preview e Development) até a implementação oficial com a Rede e confirmação
-   * confiável do pagamento na Fase 2. Estrutura mantida para integração futura.
+   * Gera cobrança PIX oficial na API e.Rede v2 (OAuth 2.0 -> POST /v2/transactions, kind='pix').
+   * Retorna exclusivamente o QR Code e código Copia e Cola oficiais da Rede com status Pending.
+   * Nunca gera QR Code genérico, simulado ou aprovação antecipada.
    */
   public async processPixPayment(payload: RedePixPaymentPayload): Promise<RedeTransactionResult> {
     const cfg = this.readEnvConfig();
     const isSandbox = cfg.environment !== 'production';
+    const financialMode: RedeFinancialMode = isSandbox ? 'sandbox_test' : 'live_production';
 
-    // Guarda explícita: enquanto não houver integração oficial de PIX com a Rede,
-    // nenhuma cobrança ou QR Code fictício pode ser gerado em qualquer ambiente.
     if (!this.isPixEnabled()) {
       return {
         success: false,
         provider: 'rede',
         environment: cfg.environment,
         isSandbox,
-        financialMode: isSandbox ? 'sandbox_test' : 'live_production',
+        financialMode,
+        kind: 'pix',
         transactionId: '',
         status: 'Error',
         amount: Number(payload.amount) || 0,
         errorCode: 'PIX_UNAVAILABLE_IN_PRODUCTION',
         requestSent: false,
         returnMessage:
-          'Pagamento via PIX indisponível no momento enquanto a integração oficial está em implantação. Utilize Cartão de Crédito.',
+          this.getPaymentCapabilities().pix_unavailable_reason ||
+          'Pagamento via PIX indisponível neste ambiente. Utilize Cartão de Crédito.',
       };
     }
 
-    // Ponto de extensão reservado para a integração oficial de PIX da Rede (Fase 2).
-    return {
-      success: false,
-      provider: 'rede',
-      environment: cfg.environment,
-      isSandbox,
-      financialMode: isSandbox ? 'sandbox_test' : 'live_production',
-      transactionId: '',
-      status: 'Error',
-      amount: Number(payload.amount) || 0,
-      errorCode: 'PIX_UNAVAILABLE_IN_PRODUCTION',
-      requestSent: false,
-      returnMessage: 'Integração oficial de PIX ainda não implementada.',
+    const amountInCents = Math.round(Number(payload.amount) * 100);
+    if (!Number.isFinite(amountInCents) || amountInCents <= 0) {
+      return {
+        success: false,
+        provider: 'rede',
+        environment: cfg.environment,
+        isSandbox,
+        financialMode,
+        kind: 'pix',
+        transactionId: '',
+        status: 'Error',
+        amount: Number(payload.amount) || 0,
+        errorCode: 'INVALID_TRANSACTION_REQUEST',
+        requestSent: false,
+        returnMessage: 'Valor da cobrança PIX inválido para processamento na Rede.',
+      };
+    }
+
+    let authResult: { accessToken: string; environment: RedeEnvironment };
+    try {
+      authResult = await this.getAccessToken();
+    } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_AUTH_FAILED', err?.message || 'Erro ao autenticar na Rede');
+      return {
+        success: false,
+        provider: 'rede',
+        environment: cfg.environment,
+        isSandbox,
+        financialMode,
+        kind: 'pix',
+        transactionId: '',
+        status: 'Error',
+        amount: payload.amount,
+        errorCode: gatewayErr.code,
+        httpStatus: gatewayErr.httpStatus,
+        requestSent: false,
+        returnMessage: gatewayErr.message,
+      };
+    }
+
+    const txReference = payload.reference
+      ? sanitizeReferenceInput(payload.reference)
+      : buildOrderReference(payload.orderId);
+    const expMinutes =
+      Number.isFinite(Number(payload.expirationMinutes)) && Number(payload.expirationMinutes) >= 5
+        ? Math.min(1440, Math.trunc(Number(payload.expirationMinutes)))
+        : this.getPixExpirationMinutes();
+    const expiresAtDate = new Date(Date.now() + expMinutes * 60 * 1000);
+    const redeDateTimeExpiration = formatRedePixDateTimeSaoPaulo(expiresAtDate);
+
+    const bodyPayload = {
+      kind: 'pix',
+      reference: txReference,
+      amount: amountInCents,
+      qrCode: {
+        dateTimeExpiration: redeDateTimeExpiration,
+      },
     };
+
+    try {
+      const response = await this.fetchWithTimeout(`${this.getBaseUrl(cfg.environment)}/transactions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${authResult.accessToken}`,
+          'Transaction-Response': 'brand-return-opened',
+        },
+        body: JSON.stringify(bodyPayload),
+      });
+
+      if (response.status === 401 || response.status === 403) {
+        this.cachedToken = null;
+        const data = await this.parseJsonSafely(response);
+        return {
+          success: false,
+          provider: 'rede',
+          environment: cfg.environment,
+          isSandbox,
+          financialMode,
+          kind: 'pix',
+          transactionId: '',
+          reference: txReference,
+          status: 'Error',
+          amount: payload.amount,
+          errorCode: 'REDE_AUTH_FAILED',
+          httpStatus: response.status,
+          requestSent: false,
+          returnCode: data.returnCode !== undefined ? String(data.returnCode) : undefined,
+          returnMessage: data.returnMessage || `Token OAuth rejeitado pela Rede ao gerar PIX (HTTP ${response.status}).`,
+        };
+      }
+
+      const data = await this.parseJsonSafely(response);
+      const qrBlock =
+        data.qrCodeResponse && typeof data.qrCodeResponse === 'object'
+          ? data.qrCodeResponse
+          : data.qrCode && typeof data.qrCode === 'object'
+            ? data.qrCode
+            : data;
+
+      const returnCode =
+        qrBlock.returnCode !== undefined && qrBlock.returnCode !== null
+          ? String(qrBlock.returnCode)
+          : data.returnCode !== undefined && data.returnCode !== null
+            ? String(data.returnCode)
+            : undefined;
+      const returnMessage =
+        qrBlock.returnMessage ||
+        data.returnMessage ||
+        (response.ok ? 'Cobrança PIX gerada na Rede.' : `Falha ao gerar cobrança PIX na Rede (HTTP ${response.status}).`);
+
+      const tid = String(data.tid || qrBlock.tid || '').trim();
+      const txId = String(qrBlock.txId || data.txId || '').trim() || undefined;
+      const pixQrCodeText = String(qrBlock.qrCodeData || data.qrCodeData || '').trim() || undefined;
+      const pixQrCode = normalizePixQrImage(qrBlock.qrCodeImage || data.qrCodeImage);
+      const pixExpiresAt = parseRedePixExpirationToIso(
+        qrBlock.dateTimeExpiration || data.dateTimeExpiration,
+        expiresAtDate
+      );
+
+      if (!response.ok || (returnCode && returnCode !== '00')) {
+        return {
+          success: false,
+          provider: 'rede',
+          environment: cfg.environment,
+          isSandbox,
+          financialMode,
+          kind: 'pix',
+          transactionId: tid,
+          reference: data.reference ? String(data.reference) : txReference,
+          status: response.status >= 500 ? 'Error' : 'Denied',
+          amount: payload.amount,
+          returnCode,
+          returnMessage,
+          errorCode: response.status >= 500 ? 'REDE_COMMUNICATION_ERROR' : 'PAYMENT_DENIED',
+          httpStatus: response.status,
+          requestSent: true,
+          rawResponse: data,
+        };
+      }
+
+      if (!tid || !pixQrCodeText) {
+        return {
+          success: false,
+          provider: 'rede',
+          environment: cfg.environment,
+          isSandbox,
+          financialMode,
+          kind: 'pix',
+          transactionId: tid,
+          reference: data.reference ? String(data.reference) : txReference,
+          status: 'Error',
+          amount: payload.amount,
+          returnCode,
+          returnMessage: 'A Rede não retornou TID ou código Copia e Cola válidos para a cobrança PIX.',
+          errorCode: 'REDE_COMMUNICATION_ERROR',
+          httpStatus: response.status,
+          requestSent: true,
+          rawResponse: data,
+        };
+      }
+
+      // Criação de cobrança PIX sempre nasce Pendente até confirmação real por Webhook ou Consulta
+      return {
+        success: true,
+        provider: 'rede',
+        environment: cfg.environment,
+        isSandbox,
+        financialMode,
+        kind: 'pix',
+        transactionId: tid,
+        reference: data.reference ? String(data.reference) : txReference,
+        status: 'Pending',
+        amount: data.amount ? Number(data.amount) / 100 : payload.amount,
+        returnCode: returnCode || '00',
+        returnMessage,
+        httpStatus: response.status,
+        requestSent: true,
+        pixTxId: txId,
+        pixQrCode,
+        pixQrCodeText,
+        pixExpiresAt,
+        rawResponse: data,
+      };
+    } catch (err: any) {
+      const gatewayErr = err instanceof RedeGatewayError
+        ? err
+        : new RedeGatewayError('REDE_COMMUNICATION_ERROR', err?.message || 'Erro ao comunicar com a Rede ao gerar PIX');
+      return {
+        success: false,
+        provider: 'rede',
+        environment: cfg.environment,
+        isSandbox,
+        financialMode,
+        kind: 'pix',
+        transactionId: '',
+        reference: txReference,
+        status: 'Error',
+        amount: payload.amount,
+        errorCode: gatewayErr.code,
+        requestSent: gatewayErr.code === 'REDE_TIMEOUT',
+        returnMessage: gatewayErr.message,
+      };
+    }
   }
 
   /**
@@ -870,37 +1167,90 @@ export class RedePaymentService {
       }
 
       const data = await this.parseJsonSafely(response);
-      // e.Rede GET /transactions/{tid} pode encapsular os dados em `authorization`
       const authBlock = data.authorization && typeof data.authorization === 'object' ? data.authorization : data;
-      const returnCode = authBlock.returnCode !== undefined ? String(authBlock.returnCode) : data.returnCode !== undefined ? String(data.returnCode) : undefined;
-      const rawAmount = authBlock.amount ?? data.amount ?? 0;
-      const refundsList = Array.isArray(data.refunds) ? data.refunds : Array.isArray(authBlock.refunds) ? authBlock.refunds : undefined;
+      const qrBlock =
+        (data.qrCodeResponse && typeof data.qrCodeResponse === 'object' ? data.qrCodeResponse : null) ||
+        (authBlock?.qrCodeResponse && typeof authBlock.qrCodeResponse === 'object' ? authBlock.qrCodeResponse : null);
+      const isPix = Boolean(
+        qrBlock ||
+        String(data.kind || authBlock.kind || '').trim().toLowerCase() === 'pix' ||
+        data.txId ||
+        authBlock.txId
+      );
+      const returnCode =
+        qrBlock?.returnCode !== undefined
+          ? String(qrBlock.returnCode)
+          : authBlock.returnCode !== undefined
+            ? String(authBlock.returnCode)
+            : data.returnCode !== undefined
+              ? String(data.returnCode)
+              : undefined;
+      const rawAmount = qrBlock?.amount ?? authBlock.amount ?? data.amount ?? 0;
+      const refundsList = Array.isArray(data.refunds)
+        ? data.refunds
+        : Array.isArray(authBlock.refunds)
+          ? authBlock.refunds
+          : Array.isArray(qrBlock?.refunds)
+            ? qrBlock.refunds
+            : undefined;
       const firstRefundId = Array.isArray(refundsList) && refundsList[0]?.refundId ? String(refundsList[0].refundId) : undefined;
       const isSandbox = cfg.environment !== 'production';
+      const rawStatus = qrBlock?.status ?? authBlock.status ?? data.status;
+      const normalizedStatus =
+        response.ok && returnCode !== '78'
+          ? normalizeRedeStatus(rawStatus, returnCode, refundsList, { isPix })
+          : 'Error';
 
       return {
-        success: response.ok && returnCode !== '78',
+        success: response.ok && returnCode !== '78' && normalizedStatus !== 'Error',
         provider: 'rede',
         environment: cfg.environment,
         isSandbox,
         financialMode: isSandbox ? 'sandbox_test' : 'live_production',
-        transactionId: authBlock.tid || data.tid || tid,
-        reference: authBlock.reference || data.reference ? String(authBlock.reference || data.reference) : undefined,
+        kind: isPix ? 'pix' : 'credit',
+        transactionId: String(qrBlock?.tid || authBlock.tid || data.tid || tid),
+        reference:
+          authBlock.reference || data.reference
+            ? String(authBlock.reference || data.reference)
+            : undefined,
         authorizationCode: authBlock.authorizationCode || data.authorizationCode || data.brand?.authorizationCode,
         nsu: authBlock.nsu || data.nsu ? String(authBlock.nsu || data.nsu) : undefined,
         refundId: firstRefundId,
-        status: response.ok && returnCode !== '78'
-          ? normalizeRedeStatus(authBlock.status ?? data.status, returnCode, refundsList)
-          : 'Error',
+        status: normalizedStatus,
         amount: Number(rawAmount) ? Number(rawAmount) / 100 : 0,
         returnCode,
-        returnMessage: authBlock.returnMessage || data.returnMessage || (response.ok ? 'Consulta concluída.' : `Falha ao consultar transação (HTTP ${response.status}).`),
-        errorCode: response.ok && returnCode !== '78'
-          ? undefined
-          : response.status === 401 || response.status === 403
-            ? 'REDE_AUTH_FAILED'
-            : 'REDE_COMMUNICATION_ERROR',
+        returnMessage:
+          qrBlock?.returnMessage ||
+          authBlock.returnMessage ||
+          data.returnMessage ||
+          (response.ok ? 'Consulta concluída.' : `Falha ao consultar transação (HTTP ${response.status}).`),
+        errorCode:
+          response.ok && returnCode !== '78'
+            ? undefined
+            : response.status === 401 || response.status === 403
+              ? 'REDE_AUTH_FAILED'
+              : 'REDE_COMMUNICATION_ERROR',
         httpStatus: response.status,
+        pixTxId: String(qrBlock?.txId || authBlock?.txId || data.txId || '').trim() || undefined,
+        pixE2eId:
+          String(
+            qrBlock?.endToEndId ||
+              qrBlock?.e2eId ||
+              authBlock?.endToEndId ||
+              authBlock?.e2eId ||
+              data.endToEndId ||
+              data.e2eId ||
+              ''
+          ).trim() || undefined,
+        pixQrCode: normalizePixQrImage(qrBlock?.qrCodeImage || authBlock?.qrCodeImage || data.qrCodeImage),
+        pixQrCodeText: String(qrBlock?.qrCodeData || authBlock?.qrCodeData || data.qrCodeData || '').trim() || undefined,
+        pixExpiresAt:
+          qrBlock?.dateTimeExpiration || authBlock?.dateTimeExpiration || data.dateTimeExpiration
+            ? parseRedePixExpirationToIso(
+                qrBlock?.dateTimeExpiration || authBlock?.dateTimeExpiration || data.dateTimeExpiration,
+                new Date()
+              )
+            : undefined,
         rawResponse: data,
       };
     } catch (err: any) {
@@ -923,7 +1273,7 @@ export class RedePaymentService {
   /**
    * Consulta transação na API e.Rede v2 por `reference` (GET /v2/transactions?reference={reference}).
    * Contrato oficial e.Rede v2:
-   *  - HTTP 200 com `authorization` / `tid`: transação encontrada (`found: true`).
+   *  - HTTP 200 com `authorization` / `qrCodeResponse` / `tid`: transação encontrada (`found: true`).
    *  - HTTP 404 ou `returnCode: '78'` ("Transaction does not exist"): confirmadamente inexistente (`notFound: true`).
    *  - Falhas de OAuth, timeout ou 5xx: resultado desconhecido (`found: false, notFound: false`) — nunca assumir inexistência!
    */
@@ -990,12 +1340,24 @@ export class RedePaymentService {
 
       const data = await this.parseJsonSafely(response);
       const authBlock = data.authorization && typeof data.authorization === 'object' ? data.authorization : data;
-      const returnCode = authBlock.returnCode !== undefined
-        ? String(authBlock.returnCode)
-        : data.returnCode !== undefined
-          ? String(data.returnCode)
-          : undefined;
-      const returnMessage = authBlock.returnMessage || data.returnMessage;
+      const qrBlock =
+        (data.qrCodeResponse && typeof data.qrCodeResponse === 'object' ? data.qrCodeResponse : null) ||
+        (authBlock?.qrCodeResponse && typeof authBlock.qrCodeResponse === 'object' ? authBlock.qrCodeResponse : null);
+      const isPix = Boolean(
+        qrBlock ||
+        String(data.kind || authBlock.kind || '').trim().toLowerCase() === 'pix' ||
+        data.txId ||
+        authBlock.txId
+      );
+      const returnCode =
+        qrBlock?.returnCode !== undefined
+          ? String(qrBlock.returnCode)
+          : authBlock.returnCode !== undefined
+            ? String(authBlock.returnCode)
+            : data.returnCode !== undefined
+              ? String(data.returnCode)
+              : undefined;
+      const returnMessage = qrBlock?.returnMessage || authBlock.returnMessage || data.returnMessage;
 
       // Código oficial e.Rede 78 (ou HTTP 404): transação confirmadamente inexistente
       if (response.status === 404 || returnCode === '78') {
@@ -1023,19 +1385,27 @@ export class RedePaymentService {
         };
       }
 
-      const tid = String(authBlock.tid || data.tid || '').trim();
-      const rawAmount = authBlock.amount ?? data.amount ?? 0;
-      const refundsList = Array.isArray(data.refunds) ? data.refunds : Array.isArray(authBlock.refunds) ? authBlock.refunds : undefined;
+      const tid = String(qrBlock?.tid || authBlock.tid || data.tid || '').trim();
+      const rawAmount = qrBlock?.amount ?? authBlock.amount ?? data.amount ?? 0;
+      const refundsList = Array.isArray(data.refunds)
+        ? data.refunds
+        : Array.isArray(authBlock.refunds)
+          ? authBlock.refunds
+          : Array.isArray(qrBlock?.refunds)
+            ? qrBlock.refunds
+            : undefined;
       const firstRefundId = Array.isArray(refundsList) && refundsList[0]?.refundId ? String(refundsList[0].refundId) : undefined;
-      const normalizedStatus = normalizeRedeStatus(authBlock.status ?? data.status, returnCode, refundsList);
+      const rawStatus = qrBlock?.status ?? authBlock.status ?? data.status;
+      const normalizedStatus = normalizeRedeStatus(rawStatus, returnCode, refundsList, { isPix });
       const isSandbox = cfg.environment !== 'production';
 
       const transaction: RedeTransactionResult = {
-        success: normalizedStatus === 'Approved',
+        success: normalizedStatus === 'Approved' || (isPix && normalizedStatus === 'Pending'),
         provider: 'rede',
         environment: cfg.environment,
         isSandbox,
         financialMode: isSandbox ? 'sandbox_test' : 'live_production',
+        kind: isPix ? 'pix' : 'credit',
         transactionId: tid,
         reference: authBlock.reference || data.reference ? String(authBlock.reference || data.reference) : sanitizedRef,
         authorizationCode: authBlock.authorizationCode || data.authorizationCode || data.brand?.authorizationCode,
@@ -1046,6 +1416,26 @@ export class RedePaymentService {
         returnCode,
         returnMessage: returnMessage || 'Transação localizada na Rede.',
         httpStatus: response.status,
+        pixTxId: String(qrBlock?.txId || authBlock?.txId || data.txId || '').trim() || undefined,
+        pixE2eId:
+          String(
+            qrBlock?.endToEndId ||
+              qrBlock?.e2eId ||
+              authBlock?.endToEndId ||
+              authBlock?.e2eId ||
+              data.endToEndId ||
+              data.e2eId ||
+              ''
+          ).trim() || undefined,
+        pixQrCode: normalizePixQrImage(qrBlock?.qrCodeImage || authBlock?.qrCodeImage || data.qrCodeImage),
+        pixQrCodeText: String(qrBlock?.qrCodeData || authBlock?.qrCodeData || data.qrCodeData || '').trim() || undefined,
+        pixExpiresAt:
+          qrBlock?.dateTimeExpiration || authBlock?.dateTimeExpiration || data.dateTimeExpiration
+            ? parseRedePixExpirationToIso(
+                qrBlock?.dateTimeExpiration || authBlock?.dateTimeExpiration || data.dateTimeExpiration,
+                new Date()
+              )
+            : undefined,
         rawResponse: data,
       };
 

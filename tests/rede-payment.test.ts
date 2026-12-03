@@ -3408,24 +3408,42 @@ describe('Fase 1.3 — Auditoria de atomicidade Lua, heartbeat, event loop, Sand
   });
 });
 
-describe('Fase 1.5 — Bloqueio definitivo do PIX simulado e diagnóstico real do Upstash', () => {
-  it('39. PIX permanece bloqueado em TODOS os ambientes (Production, Preview e Development) no backend e no frontend', async () => {
-    const environments: Array<{ label: string; env: Record<string, string | undefined> }> = [
+describe('Fase 1.5 / 1.8 — Bloqueio definitivo do PIX simulado, capability gating oficial e diagnóstico real do Upstash', () => {
+  it('39. Confirmação manual de PIX sandbox (/confirm-sandbox-pix) permanece bloqueada em TODOS os ambientes; PIX oficial respeita gating Sandbox vs Production', async () => {
+    const environments: Array<{
+      label: string;
+      env: Record<string, string | undefined>;
+      expectedOfficialPix: boolean;
+    }> = [
       {
-        label: 'development + sandbox',
+        label: 'development + sandbox (oficial habilitado)',
         env: { NODE_ENV: 'development', REDE_ENVIRONMENT: 'sandbox' },
+        expectedOfficialPix: true,
       },
       {
-        label: 'preview + sandbox',
+        label: 'preview + sandbox (oficial habilitado)',
         env: { VERCEL: '1', VERCEL_ENV: 'preview', REDE_ENVIRONMENT: 'sandbox' },
+        expectedOfficialPix: true,
       },
       {
-        label: 'production + sandbox',
+        label: 'preview + sandbox com REDE_PIX_ENABLED=false (desabilitado explicitamente)',
+        env: { VERCEL: '1', VERCEL_ENV: 'preview', REDE_ENVIRONMENT: 'sandbox', REDE_PIX_ENABLED: 'false' },
+        expectedOfficialPix: false,
+      },
+      {
+        label: 'production + sandbox sem opt-in REDE_PIX_ENABLED (bloqueado)',
         env: { VERCEL: '1', VERCEL_ENV: 'production', REDE_ENVIRONMENT: 'sandbox' },
+        expectedOfficialPix: false,
       },
       {
-        label: 'production + production',
+        label: 'production + production sem opt-in REDE_PIX_ENABLED (bloqueado)',
         env: { VERCEL: '1', VERCEL_ENV: 'production', REDE_ENVIRONMENT: 'production' },
+        expectedOfficialPix: false,
+      },
+      {
+        label: 'production + production com REDE_PIX_ENABLED=true (oficial habilitado explicitamente)',
+        env: { VERCEL: '1', VERCEL_ENV: 'production', REDE_ENVIRONMENT: 'production', REDE_PIX_ENABLED: 'true' },
+        expectedOfficialPix: true,
       },
     ];
 
@@ -3440,22 +3458,25 @@ describe('Fase 1.5 — Bloqueio definitivo do PIX simulado e diagnóstico real d
         }),
       });
 
-      assert.equal(svc.isPixEnabled(), false, `isPixEnabled deve ser false em ${scenario.label}`);
+      assert.equal(
+        svc.isPixEnabled(),
+        scenario.expectedOfficialPix,
+        `isPixEnabled mismatch em ${scenario.label}`
+      );
       assert.equal(
         svc.isSandboxPixConfirmationEnabled(),
         false,
-        `isSandboxPixConfirmationEnabled deve ser false em ${scenario.label}`
+        `isSandboxPixConfirmationEnabled deve ser sempre false em ${scenario.label}`
       );
 
       const caps = svc.getPaymentCapabilities();
-      assert.equal(caps.pix, false, `capabilities.pix deve ser false em ${scenario.label}`);
+      assert.equal(caps.pix, scenario.expectedOfficialPix, `capabilities.pix mismatch em ${scenario.label}`);
       assert.equal(
         caps.pix_sandbox_confirmation,
         false,
         `capabilities.pix_sandbox_confirmation deve ser false em ${scenario.label}`
       );
       assert.equal(caps.credit_card, true);
-      assert.ok(caps.pix_unavailable_reason);
 
       const filtered = filterEnabledPaymentMethods(['credit_card', 'pix'], {
         provider: caps.provider,
@@ -3465,19 +3486,10 @@ describe('Fase 1.5 — Bloqueio definitivo do PIX simulado e diagnóstico real d
         environment: caps.environment,
         pix_unavailable_reason: caps.pix_unavailable_reason,
       });
-      assert.deepEqual(filtered, ['credit_card']);
-
-      const pixRes = await svc.processPixPayment({
-        orderId: 505,
-        amount: 299,
-        customer: { name: 'Aluna Teste', email: 'aluna@example.com' },
-      });
-      assert.equal(pixRes.success, false, `processPixPayment deve falhar em ${scenario.label}`);
-      assert.equal(pixRes.status, 'Error');
-      assert.equal(pixRes.errorCode, 'PIX_UNAVAILABLE_IN_PRODUCTION');
-      assert.equal(pixRes.requestSent, false);
-      assert.equal(pixRes.pixQrCode, undefined);
-      assert.equal(pixRes.pixQrCodeText, undefined);
+      assert.deepEqual(
+        filtered,
+        scenario.expectedOfficialPix ? ['credit_card', 'pix'] : ['credit_card']
+      );
 
       const { client: mockSb, state } = createMockSupabase();
       await withTestServer(
@@ -3494,28 +3506,40 @@ describe('Fase 1.5 — Bloqueio definitivo do PIX simulado e diagnóstico real d
           const capRes = await fetch(`${baseUrl}/api/checkout/payment-capabilities`);
           const capBody = await capRes.json();
           assert.equal(capRes.status, 200);
-          assert.equal(capBody.pix, false);
+          assert.equal(capBody.pix, scenario.expectedOfficialPix);
           assert.equal(capBody.pix_sandbox_confirmation, false);
 
-          const createRes = await fetch(`${baseUrl}/api/checkout/create-order`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ offerId: 1, paymentMethod: 'pix' }),
-          });
-          const createBody = await createRes.json();
-          assert.equal(createRes.status, 400);
-          assert.equal(createBody.code, 'PIX_UNAVAILABLE_IN_PRODUCTION');
+          if (!scenario.expectedOfficialPix) {
+            const directPix = await svc.processPixPayment({
+              orderId: 505,
+              amount: 299,
+              customer: { name: 'Aluna Teste', email: 'aluna@example.com' },
+            });
+            assert.equal(directPix.success, false);
+            assert.equal(directPix.errorCode, 'PIX_UNAVAILABLE_IN_PRODUCTION');
+            assert.equal(directPix.requestSent, false);
 
-          const payRes = await fetch(`${baseUrl}/api/checkout/pay`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ orderId: 101, paymentMethod: 'pix' }),
-          });
-          const payBody = await payRes.json();
-          assert.equal(payRes.status, 400);
-          assert.equal(payBody.code, 'PIX_UNAVAILABLE_IN_PRODUCTION');
-          assert.equal(state.paymentInserts.length, 0);
+            const createRes = await fetch(`${baseUrl}/api/checkout/create-order`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ offerId: 1, paymentMethod: 'pix' }),
+            });
+            const createBody = await createRes.json();
+            assert.equal(createRes.status, 400);
+            assert.equal(createBody.code, 'PIX_UNAVAILABLE_IN_PRODUCTION');
 
+            const payRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ orderId: 101, paymentMethod: 'pix' }),
+            });
+            const payBody = await payRes.json();
+            assert.equal(payRes.status, 400);
+            assert.equal(payBody.code, 'PIX_UNAVAILABLE_IN_PRODUCTION');
+            assert.equal(state.paymentInserts.length, 0);
+          }
+
+          // Confirmação simulada de PIX sandbox continua 100% bloqueada (403) em TODOS os cenários
           const confirmRes = await fetch(`${baseUrl}/api/checkout/orders/101/confirm-sandbox-pix`, {
             method: 'POST',
           });
@@ -4875,6 +4899,929 @@ describe('Fase 1.7 — Central de Pagamentos no Painel Administrativo (/manage?t
     assert.equal(resolvePaymentEnvironment({ gateway_response: { environment: 'production' } }), 'production');
   });
 });
+
+function createPixLifecycleMockSupabase() {
+  const users = [
+    { id: 42, name: 'Mariana PIX', email: 'mariana.pix@exemplo.com', role: 'student' },
+  ];
+  const orders = [
+    {
+      id: 801,
+      user_id: 42,
+      product_id: 100,
+      offer_id: 200,
+      status: 'pending',
+      product_title_snapshot: 'Jornada Despertar',
+      offer_title_snapshot: 'Oferta PIX',
+      total_amount: 297.5,
+      installments_chosen: 1,
+      max_installments_snapshot: 12,
+      access_conditions_snapshot: {
+        allow_cash_payment: true,
+        accepted_payment_methods: ['credit_card', 'pix'],
+      },
+      granted_experiences_snapshot: [{ id: 1, title: 'Jornada Despertar Interior' }],
+      coupon_code: null,
+      created_at: '2026-12-03T10:00:00.000Z',
+    },
+    {
+      id: 802,
+      user_id: 42,
+      product_id: 100,
+      offer_id: 200,
+      status: 'pending',
+      product_title_snapshot: 'Jornada Despertar',
+      offer_title_snapshot: 'Oferta PIX',
+      total_amount: 199,
+      installments_chosen: 1,
+      max_installments_snapshot: 12,
+      access_conditions_snapshot: {
+        allow_cash_payment: true,
+        accepted_payment_methods: ['credit_card', 'pix'],
+      },
+      granted_experiences_snapshot: [{ id: 1, title: 'Jornada Despertar Interior' }],
+      coupon_code: null,
+      created_at: '2026-12-03T10:05:00.000Z',
+    },
+  ];
+  const orderItems = [
+    {
+      order_id: 801,
+      product_id: 100,
+      product_title_snapshot: 'Jornada Despertar',
+      offer_title_snapshot: 'Oferta PIX',
+      granted_experiences_snapshot: [{ id: 1, title: 'Jornada Despertar Interior' }],
+    },
+    {
+      order_id: 802,
+      product_id: 100,
+      product_title_snapshot: 'Jornada Despertar',
+      offer_title_snapshot: 'Oferta PIX',
+      granted_experiences_snapshot: [{ id: 1, title: 'Jornada Despertar Interior' }],
+    },
+  ];
+  const payments: any[] = [];
+  const accessGrants: any[] = [
+    { id: 950, user_id: 42, experience_id: 99, origin_type: 'manual_grant', origin_id: null, status: 'active' },
+  ];
+  const auditLogs: any[] = [];
+  const experiences = [{ id: 1, title: 'Jornada Despertar Interior', type: 'journey' }];
+
+  const tables: Record<string, any[]> = {
+    users,
+    orders,
+    order_items: orderItems,
+    payments,
+    access_grants: accessGrants,
+    audit_logs: auditLogs,
+    experiences,
+  };
+
+  let nextPaymentId = 5001;
+  let nextGrantId = 951;
+
+  const makeChain = (table: string) => {
+    const filters: Array<(row: any) => boolean> = [];
+    let limitN: number | null = null;
+    let sortCol: string | null = null;
+    let sortAsc = true;
+    let pendingUpdate: Record<string, any> | null = null;
+
+    const exec = async () => {
+      let rows = (tables[table] || []).filter(r => filters.every(fn => fn(r)));
+      if (pendingUpdate) {
+        // Simula trigger trg_protect_payment_history do PostgreSQL
+        if (table === 'payments') {
+          for (const row of rows) {
+            if (row.status === 'completed' && pendingUpdate.status !== 'refunded') {
+              return {
+                data: null,
+                error: { message: 'Pagamentos concluídos não podem ser alterados livremente; use estorno.' },
+              };
+            }
+          }
+        }
+        for (const row of rows) {
+          Object.assign(row, pendingUpdate);
+        }
+        return { data: rows, error: null };
+      }
+      if (sortCol) {
+        rows = [...rows].sort((a, b) => {
+          const av = a[sortCol!];
+          const bv = b[sortCol!];
+          return sortAsc ? (av > bv ? 1 : av < bv ? -1 : 0) : (av < bv ? 1 : av > bv ? -1 : 0);
+        });
+      }
+      if (limitN !== null) rows = rows.slice(0, limitN);
+      return { data: rows, error: null };
+    };
+
+    const chain: any = {
+      select() {
+        return chain;
+      },
+      update(patch: Record<string, any>) {
+        pendingUpdate = patch;
+        return chain;
+      },
+      eq(col: string, val: any) {
+        filters.push(r => String(r[col]) === String(val));
+        return chain;
+      },
+      in(col: string, vals: any[]) {
+        const set = new Set(vals.map(String));
+        filters.push(r => set.has(String(r[col])));
+        return chain;
+      },
+      order(col: string, opts?: { ascending?: boolean }) {
+        sortCol = col;
+        sortAsc = opts?.ascending !== false;
+        return chain;
+      },
+      limit(n: number) {
+        limitN = n;
+        return chain;
+      },
+      async insert(rows: any[]) {
+        const inserted: any[] = [];
+        for (const row of rows) {
+          const rec = { ...row };
+          if (table === 'payments') {
+            rec.id = rec.id || nextPaymentId++;
+            rec.created_at = rec.created_at || new Date().toISOString();
+          } else if (table === 'audit_logs') {
+            rec.id = auditLogs.length + 1;
+            rec.created_at = new Date().toISOString();
+          }
+          tables[table].push(rec);
+          inserted.push(rec);
+        }
+        return { data: inserted, error: null };
+      },
+      async maybeSingle() {
+        const res = await exec();
+        if (res.error) return { data: null, error: res.error };
+        return { data: res.data?.[0] || null, error: null };
+      },
+      then(resolve: any, reject?: any) {
+        return exec().then(resolve, reject);
+      },
+    };
+    return chain;
+  };
+
+  return {
+    state: { orders, payments, accessGrants, auditLogs },
+    client: {
+      from(table: string) {
+        return makeChain(table);
+      },
+      async rpc(fnName: string, args: any) {
+        const payload = args?.p_payload || {};
+        if (fnName === 'confirm_order_payment') {
+          const orderId = Number(payload.order_id);
+          const order = orders.find(o => Number(o.id) === orderId);
+          if (!order) return { data: null, error: { message: 'Order not found' } };
+
+          const existingCompleted = payments.find(p => Number(p.order_id) === orderId && p.status === 'completed');
+          if (!existingCompleted) {
+            const pendingPix = [...payments]
+              .reverse()
+              .find(
+                p =>
+                  Number(p.order_id) === orderId &&
+                  p.status === 'pending' &&
+                  (!payload.gateway_transaction_id || p.gateway_transaction_id === payload.gateway_transaction_id)
+              );
+            if (pendingPix) {
+              pendingPix.status = 'completed';
+              pendingPix.paid_at = new Date().toISOString();
+              pendingPix.gateway_response = payload.gateway_response || pendingPix.gateway_response;
+            } else {
+              payments.push({
+                id: nextPaymentId++,
+                order_id: orderId,
+                provider: payload.provider || 'rede',
+                payment_method: payload.payment_method || 'pix',
+                installments: payload.installments || 1,
+                status: 'completed',
+                amount: payload.amount ?? order.total_amount,
+                gateway_transaction_id: payload.gateway_transaction_id || null,
+                gateway_response: payload.gateway_response || {},
+                paid_at: new Date().toISOString(),
+                created_at: new Date().toISOString(),
+              });
+            }
+          }
+
+          order.status = 'paid';
+          const granted: any[] = [];
+          for (const snap of order.granted_experiences_snapshot || []) {
+            const expId = Number(snap.id);
+            const already = accessGrants.find(
+              g => g.user_id === order.user_id && g.experience_id === expId && g.origin_type === 'purchase' && g.origin_id === orderId
+            );
+            if (!already) {
+              const g = {
+                id: nextGrantId++,
+                user_id: order.user_id,
+                experience_id: expId,
+                origin_type: 'purchase',
+                origin_id: orderId,
+                status: 'active',
+              };
+              accessGrants.push(g);
+              granted.push(g);
+            } else {
+              granted.push(already);
+            }
+          }
+          return { data: { order_id: orderId, status: 'paid', access_grants: granted }, error: null };
+        }
+
+        if (fnName === 'refund_order_payment') {
+          const payment = payments.find(p => Number(p.id) === Number(payload.payment_id));
+          if (!payment) return { data: null, error: { message: 'Payment not found' } };
+          payment.status = 'refunded';
+          payment.refunded_at = new Date().toISOString();
+          payment.gateway_response = payload.gateway_response || payment.gateway_response;
+          const order = orders.find(o => Number(o.id) === Number(payment.order_id));
+          if (order) order.status = 'refunded';
+          const affected: number[] = [];
+          let revoked = 0;
+          for (const g of accessGrants) {
+            if (g.origin_type === 'purchase' && Number(g.origin_id) === Number(payment.order_id) && g.status === 'active') {
+              g.status = 'revoked';
+              revoked++;
+              affected.push(g.experience_id);
+            }
+          }
+          return {
+            data: {
+              payment_id: payment.id,
+              order_id: payment.order_id,
+              status: 'refunded',
+              revoked_grants_count: revoked,
+              affected_experience_ids: affected,
+            },
+            error: null,
+          };
+        }
+
+        return { data: null, error: { message: `RPC ${fnName} não implementada no mock` } };
+      },
+    },
+  };
+}
+
+describe('Fase 1.8 — PIX oficial e.Rede v2 (OAuth 2.0, QR Code, Webhook PV.UPDATE_TRANSACTION_PIX, polling, expiração e estorno)', () => {
+  it('48. Geração oficial de cobrança PIX na e.Rede v2 envia valor em centavos, expiração, retorna TID/txId/QR Code/Copia e Cola reais e mantém acesso bloqueado até liquidação', async () => {
+    const capturedRequests: Array<{ url: string; method: string; body?: any }> = [];
+    const redeSvc = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        const body = init?.body && typeof init.body === 'string' && url.endsWith('/transactions')
+          ? JSON.parse(init.body)
+          : undefined;
+        capturedRequests.push({ url, method, body });
+
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-pix-sbx', expires_in: 1440 });
+        }
+
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          assert.equal(body.kind, 'pix');
+          assert.equal(body.amount, 29750);
+          assert.equal(body.reference, 'ORD-801');
+          assert.match(String(body.qrCode?.dateTimeExpiration), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/);
+          return jsonResponse({
+            reference: 'ORD-801',
+            tid: '200125000000008011',
+            nsu: '908011',
+            returnCode: '00',
+            returnMessage: 'Success.',
+            qrCodeResponse: {
+              txId: 'txid-rede-801-abc123',
+              qrCodeImage: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+              qrCodeData: '00020126580014br.gov.bcb.pix0136e-rede-sandbox-8015204000053039865406297.505802BR5915POLI FELICIDADE6009SAO PAULO62070503***6304ABCD',
+              dateTimeExpiration: '2026-12-03T18:30:00',
+            },
+          });
+        }
+
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        VERCEL: '1',
+        VERCEL_ENV: 'preview',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sbx-secret-pix',
+        REDE_PIX_EXPIRATION_MINUTES: '30',
+      }),
+    });
+
+    const mock = createPixLifecycleMockSupabase();
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mock.client, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: redeSvc,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const payRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 801, paymentMethod: 'pix' }),
+        });
+        const payBody = await payRes.json();
+
+        assert.equal(payRes.status, 200);
+        assert.equal(payBody.status, 'pending');
+        assert.equal(payBody.pix_status, 'pending');
+        assert.equal(payBody.transaction_id, '200125000000008011');
+        assert.equal(payBody.tx_id, 'txid-rede-801-abc123');
+        assert.equal(payBody.reference, 'ORD-801');
+        assert.ok(String(payBody.pix_qr_code).startsWith('data:image/png;base64,'));
+        assert.ok(String(payBody.pix_qr_code_text).includes('br.gov.bcb.pix'));
+        assert.ok(payBody.pix_expires_at);
+        assert.equal(payBody.is_sandbox, true);
+        assert.equal(payBody.granted_experiences.length, 0);
+
+        // Nenhuma confirmação de acesso pode ocorrer antes da liquidação
+        assert.equal(mock.state.orders[0].status, 'pending');
+        assert.equal(mock.state.payments.length, 1);
+        assert.equal(mock.state.payments[0].status, 'pending');
+        assert.equal((await checkUserEntitlement(mock.client, 42, 1)).hasValidOrigin, false);
+
+        // Chamada repetida com QR ativo reutiliza a mesma cobrança sem duplicar na Rede
+        const retryRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 801, paymentMethod: 'pix' }),
+        });
+        const retryBody = await retryRes.json();
+        assert.equal(retryRes.status, 200);
+        assert.equal(retryBody.reused, true);
+        assert.equal(retryBody.transaction_id, '200125000000008011');
+        assert.equal(
+          capturedRequests.filter(r => r.method === 'POST' && r.url.endsWith('/v2/transactions')).length,
+          1
+        );
+      }
+    );
+  });
+
+  it('49. Webhook oficial PV.UPDATE_TRANSACTION_PIX valida token, companyNumber, confere transação na e.Rede v2, confere valor e libera acesso de forma idempotente', async () => {
+    let liveTxStatus = 'Pending';
+    let liveAmount = 29750;
+    let liveE2eId: string | undefined;
+    let lookupCount = 0;
+
+    const redeSvc = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-pix-wh', expires_in: 1440 });
+        }
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          return jsonResponse({
+            reference: 'ORD-801',
+            tid: '200125000000008012',
+            returnCode: '00',
+            returnMessage: 'Success.',
+            qrCodeResponse: {
+              txId: 'txid-wh-801',
+              qrCodeImage: 'base64qrimg',
+              qrCodeData: '000201PIXWEBHOOK801',
+              dateTimeExpiration: '2026-12-03T19:00:00',
+            },
+          });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions/200125000000008012')) {
+          lookupCount++;
+          return jsonResponse({
+            authorization: {
+              kind: 'pix',
+              tid: '200125000000008012',
+              reference: 'ORD-801',
+              status: liveTxStatus,
+              returnCode: '00',
+              returnMessage: 'Success.',
+              amount: liveAmount,
+              qrCodeResponse: {
+                txId: 'txid-wh-801',
+                endToEndId: liveE2eId,
+                dateTimeExpiration: '2026-12-03T19:00:00',
+              },
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        VERCEL: '1',
+        VERCEL_ENV: 'preview',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sbx-secret-wh',
+        REDE_WEBHOOK_AUTH_TOKEN: 'wh-token-seguro-2026',
+      }),
+    });
+
+    const mock = createPixLifecycleMockSupabase();
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mock.client, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: redeSvc,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        const payRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 801, paymentMethod: 'pix' }),
+        });
+        assert.equal(payRes.status, 200);
+
+        // 1) Token ausente/inválido -> 401
+        const unauthWh = await fetch(`${baseUrl}/api/webhooks/rede/pix`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            events: ['PV.UPDATE_TRANSACTION_PIX'],
+            data: { tid: '200125000000008012', reference: 'ORD-801', companyNumber: '37451853' },
+          }),
+        });
+        assert.equal(unauthWh.status, 401);
+
+        // 2) Estabelecimento diferente -> 403
+        const wrongPvWh = await fetch(`${baseUrl}/api/webhooks/rede/pix`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer wh-token-seguro-2026',
+          },
+          body: JSON.stringify({
+            events: ['PV.UPDATE_TRANSACTION_PIX'],
+            data: { tid: '200125000000008012', reference: 'ORD-801', companyNumber: '99999999' },
+          }),
+        });
+        assert.equal(wrongPvWh.status, 403);
+
+        // 3) Divergência de valor retornada pela Rede -> 409 e acesso permanece bloqueado
+        liveTxStatus = 'Approved';
+        liveAmount = 100; // R$ 1,00 != R$ 297,50
+        liveE2eId = 'E123456782026120319000000000001';
+        const mismatchWh = await fetch(`${baseUrl}/api/webhooks/rede/pix`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer wh-token-seguro-2026',
+          },
+          body: JSON.stringify({
+            events: ['PV.UPDATE_TRANSACTION_PIX'],
+            data: { tid: '200125000000008012', txId: 'txid-wh-801', reference: 'ORD-801', companyNumber: '37451853' },
+          }),
+        });
+        const mismatchBody = await mismatchWh.json();
+        assert.equal(mismatchWh.status, 409);
+        assert.equal(mismatchBody.code, 'PIX_AMOUNT_MISMATCH');
+        assert.equal(mock.state.orders[0].status, 'pending');
+        assert.equal((await checkUserEntitlement(mock.client, 42, 1)).hasValidOrigin, false);
+
+        // 4) Liquidação real confirmada com valor exato -> confirma pedido, libera acesso e registra histórico
+        liveAmount = 29750;
+        const okWh = await fetch(`${baseUrl}/api/webhooks/rede/pix`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer wh-token-seguro-2026',
+          },
+          body: JSON.stringify({
+            events: ['PV.UPDATE_TRANSACTION_PIX'],
+            data: {
+              tid: '200125000000008012',
+              txId: 'txid-wh-801',
+              reference: 'ORD-801',
+              companyNumber: '37451853',
+            },
+          }),
+        });
+        const okBody = await okWh.json();
+        assert.equal(okWh.status, 200);
+        assert.equal(okBody.ok, true);
+        assert.equal(okBody.order_status, 'paid');
+        assert.equal(okBody.pix_status, 'approved');
+        assert.equal(okBody.e2e_id, 'E123456782026120319000000000001');
+        assert.equal(okBody.already_confirmed, false);
+        assert.equal(mock.state.orders[0].status, 'paid');
+        assert.equal(mock.state.payments[0].status, 'completed');
+        assert.equal((await checkUserEntitlement(mock.client, 42, 1)).hasValidOrigin, true);
+        assert.ok(lookupCount >= 2, 'Webhook nunca confia cegamente no payload e consulta e.Rede v2');
+
+        // 5) Webhook duplicado -> resposta idempotente 200 sem duplicar pagamento nem acessos nem violar imutabilidade
+        const dupWh = await fetch(`${baseUrl}/api/webhooks/rede/pix`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer wh-token-seguro-2026',
+          },
+          body: JSON.stringify({
+            events: ['PV.UPDATE_TRANSACTION_PIX'],
+            data: {
+              tid: '200125000000008012',
+              txId: 'txid-wh-801',
+              reference: 'ORD-801',
+              companyNumber: '37451853',
+            },
+          }),
+        });
+        const dupBody = await dupWh.json();
+        assert.equal(dupWh.status, 200);
+        assert.equal(dupBody.already_confirmed, true);
+        assert.equal(mock.state.payments.length, 1);
+        assert.equal(
+          mock.state.accessGrants.filter(g => g.origin_type === 'purchase' && g.origin_id === 801).length,
+          1
+        );
+        assert.ok(mock.state.auditLogs.some(a => a.action === 'PIX_WEBHOOK_DUPLICATE_IGNORED'));
+      }
+    );
+  });
+
+  it('50. Polling e verificação manual (/pix-status e /sync-pix) funcionam em contingência ao webhook e liberam acesso somente após Rede reportar Approved', async () => {
+    let liveStatus = 'Pending';
+    const redeSvc = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-poll', expires_in: 1440 });
+        }
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          return jsonResponse({
+            reference: 'ORD-801',
+            tid: '200125000000008013',
+            returnCode: '00',
+            qrCodeResponse: {
+              txId: 'txid-poll-801',
+              qrCodeImage: 'imgpoll',
+              qrCodeData: '000201PIXPOLL801',
+              dateTimeExpiration: '2026-12-03T19:30:00',
+            },
+          });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions/200125000000008013')) {
+          return jsonResponse({
+            authorization: {
+              kind: 'pix',
+              tid: '200125000000008013',
+              reference: 'ORD-801',
+              status: liveStatus,
+              returnCode: '00',
+              amount: 29750,
+              qrCodeResponse: {
+                txId: 'txid-poll-801',
+                endToEndId: liveStatus === 'Approved' ? 'E999999992026120319300000000002' : undefined,
+                dateTimeExpiration: '2026-12-03T19:30:00',
+              },
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        VERCEL: '1',
+        VERCEL_ENV: 'preview',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sbx-secret-poll',
+      }),
+    });
+
+    const mock = createPixLifecycleMockSupabase();
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mock.client, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: redeSvc,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 801, paymentMethod: 'pix' }),
+        });
+
+        // Enquanto Pending: polling mantém pedido pendente e acesso bloqueado
+        const poll1 = await fetch(`${baseUrl}/api/checkout/orders/801/pix-status`);
+        const body1 = await poll1.json();
+        assert.equal(poll1.status, 200);
+        assert.equal(body1.status, 'pending');
+        assert.equal(body1.pix_status, 'pending');
+        assert.equal((await checkUserEntitlement(mock.client, 42, 1)).hasValidOrigin, false);
+
+        // Banco liquida o PIX e o webhook ainda não chegou -> sync manual libera na hora
+        liveStatus = 'Approved';
+        const syncRes = await fetch(`${baseUrl}/api/checkout/orders/801/sync-pix`, { method: 'POST' });
+        const syncBody = await syncRes.json();
+        assert.equal(syncRes.status, 200);
+        assert.equal(syncBody.status, 'paid');
+        assert.equal(syncBody.pix_status, 'approved');
+        assert.equal(syncBody.e2e_id, 'E999999992026120319300000000002');
+        assert.equal(syncBody.granted_experiences.length, 1);
+        assert.equal((await checkUserEntitlement(mock.client, 42, 1)).hasValidOrigin, true);
+      }
+    );
+  });
+
+  it('51. PIX expirado ou cancelado mantém acesso bloqueado e permite gerar novo QR Code no mesmo pedido (ORD-{id}-P2); erro de comunicação retorna 503 sem QR falso', async () => {
+    let attemptIndex = 0;
+    let currentRedeStatus = 'Expired';
+    let simulateOutage = false;
+
+    const redeSvc = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-exp', expires_in: 1440 });
+        }
+        if (simulateOutage) {
+          return jsonResponse({ returnMessage: 'Gateway temporariamente indisponível' }, 503);
+        }
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          attemptIndex++;
+          return jsonResponse({
+            reference: body.reference,
+            tid: attemptIndex === 1 ? '200125000000008021' : '200125000000008022',
+            returnCode: '00',
+            qrCodeResponse: {
+              txId: attemptIndex === 1 ? 'txid-exp-1' : 'txid-exp-2',
+              qrCodeImage: `img-${attemptIndex}`,
+              qrCodeData: `000201PIX-${attemptIndex}`,
+              dateTimeExpiration: '2026-12-03T18:00:00',
+            },
+          });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions/200125000000008021')) {
+          return jsonResponse({
+            authorization: {
+              kind: 'pix',
+              tid: '200125000000008021',
+              reference: 'ORD-802',
+              status: currentRedeStatus,
+              returnCode: currentRedeStatus === 'Expired' ? '101' : '359',
+              amount: 19900,
+              qrCodeResponse: { txId: 'txid-exp-1' },
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        VERCEL: '1',
+        VERCEL_ENV: 'preview',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sbx-secret-exp',
+      }),
+    });
+
+    const mock = createPixLifecycleMockSupabase();
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mock.client, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: redeSvc,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        // 1) Gera primeiro QR Code para pedido 802
+        const firstRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 802, paymentMethod: 'pix' }),
+        });
+        assert.equal(firstRes.status, 200);
+
+        // 2) Rede informa Expired -> pagamento marcado failed/expired, pedido segue pending e sem acesso
+        currentRedeStatus = 'Expired';
+        const pollExp = await fetch(`${baseUrl}/api/checkout/orders/802/pix-status`);
+        const pollExpBody = await pollExp.json();
+        assert.equal(pollExp.status, 200);
+        assert.equal(pollExpBody.pix_status, 'expired');
+        assert.equal(pollExpBody.payment_status, 'failed');
+        assert.equal(mock.state.orders[1].status, 'pending');
+        assert.equal((await checkUserEntitlement(mock.client, 42, 1)).hasValidOrigin, false);
+
+        // 3) Aluna solicita novo QR Code no mesmo pedido -> referência única ORD-802-P2
+        const regenRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 802, paymentMethod: 'pix', forceNewQr: true }),
+        });
+        const regenBody = await regenRes.json();
+        assert.equal(regenRes.status, 200);
+        assert.equal(regenBody.transaction_id, '200125000000008022');
+        assert.equal(regenBody.reference, 'ORD-802-P2');
+        assert.equal(regenBody.pix_status, 'pending');
+
+        // 4) Erro de comunicação ao gerar PIX no pedido 801 -> retorna 503 sem gravar QR Code fictício
+        simulateOutage = true;
+        const errRes = await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 801, paymentMethod: 'pix' }),
+        });
+        const errBody = await errRes.json();
+        assert.equal(errRes.status, 503);
+        assert.equal(errBody.code, 'REDE_COMMUNICATION_ERROR');
+        assert.equal(mock.state.payments.filter(p => p.order_id === 801).length, 0);
+      }
+    );
+  });
+
+  it('52. Central Admin exibe detalhes PIX (txId, E2E, pix_expires_at, pix_events), consulta por TID/ORD, sincroniza PIX e realiza estorno seletivo', async () => {
+    let txStatus = 'Pending';
+    let e2eId: string | undefined;
+
+    const redeSvc = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-adm-pix', expires_in: 1440 });
+        }
+        if (method === 'POST' && url.endsWith('/v2/transactions')) {
+          return jsonResponse({
+            reference: 'ORD-801',
+            tid: '200125000000008014',
+            returnCode: '00',
+            qrCodeResponse: {
+              txId: 'txid-adm-801',
+              qrCodeImage: 'imgadm',
+              qrCodeData: '000201PIXADM801',
+              dateTimeExpiration: '2026-12-03T20:00:00',
+            },
+          });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions/200125000000008014')) {
+          return jsonResponse({
+            authorization: {
+              kind: 'pix',
+              tid: '200125000000008014',
+              reference: 'ORD-801',
+              status: txStatus,
+              returnCode: txStatus === 'Refunded' ? '359' : '00',
+              amount: 29750,
+              refunds: txStatus === 'Refunded' ? [{ refundId: 'REF-PIX-801' }] : undefined,
+              qrCodeResponse: {
+                txId: 'txid-adm-801',
+                endToEndId: e2eId,
+                dateTimeExpiration: '2026-12-03T20:00:00',
+              },
+            },
+          });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions?reference=ORD-801')) {
+          return jsonResponse({
+            authorization: {
+              kind: 'pix',
+              tid: '200125000000008014',
+              reference: 'ORD-801',
+              status: txStatus,
+              returnCode: txStatus === 'Refunded' ? '359' : '00',
+              amount: 29750,
+              qrCodeResponse: {
+                txId: 'txid-adm-801',
+                endToEndId: e2eId,
+                dateTimeExpiration: '2026-12-03T20:00:00',
+              },
+            },
+          });
+        }
+        if (method === 'POST' && url.includes('/v2/transactions/200125000000008014/refunds')) {
+          txStatus = 'Refunded';
+          return jsonResponse({
+            tid: '200125000000008014',
+            refundId: 'REF-PIX-801',
+            returnCode: '359',
+            returnMessage: 'PIX refunded.',
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        VERCEL: '1',
+        VERCEL_ENV: 'preview',
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'sbx-secret-adm',
+      }),
+    });
+
+    const mock = createPixLifecycleMockSupabase();
+    await withTestServer(
+      app => {
+        app.use(
+          '/api',
+          createCommercialRouter(() => mock.client, [], fakeAuthMiddleware, fakeAuthMiddleware, {
+            redeService: redeSvc,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+        app.use(
+          '/api/admin',
+          createAdminRouter(() => mock.client, [], fakeAdminMiddleware, fakeAdminMiddleware, {
+            redeService: redeSvc,
+            idempotencyService: createTestIdempotency().service,
+          })
+        );
+      },
+      async baseUrl => {
+        await fetch(`${baseUrl}/api/checkout/pay`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: 801, paymentMethod: 'pix' }),
+        });
+
+        const paymentId = mock.state.payments[0].id;
+        txStatus = 'Approved';
+        e2eId = 'E888888882026120320000000000003';
+
+        // 1) Admin sincroniza PIX pendente via POST /api/admin/payments/:id/sync-pix
+        const syncRes = await fetch(`${baseUrl}/api/admin/payments/${paymentId}/sync-pix`, {
+          method: 'POST',
+        });
+        const syncBody = await syncRes.json();
+        assert.equal(syncRes.status, 200);
+        assert.equal(syncBody.pix_status, 'approved');
+        assert.equal(syncBody.e2e_id, e2eId);
+        assert.equal(syncBody.granted_experiences.length, 1);
+
+        // 2) Listagem admin retorna metadados PIX e busca por txId/E2E funciona
+        const listRes = await fetch(`${baseUrl}/api/admin/payments`);
+        const listBody = await listRes.json();
+        assert.equal(listRes.status, 200);
+        assert.equal(listBody[0].payment_method, 'pix');
+        assert.equal(listBody[0].pix_tx_id, 'txid-adm-801');
+        assert.equal(listBody[0].pix_e2e_id, e2eId);
+        assert.ok(Array.isArray(listBody[0].pix_events) && listBody[0].pix_events.length >= 2);
+        assert.equal(filterAdminPayments(listBody, { search: 'txid-adm-801' }).length, 1);
+        assert.equal(filterAdminPayments(listBody, { search: e2eId }).length, 1);
+
+        // 3) Lookup por TID e ORD-801 retorna campos PIX ao vivo e registro local
+        const lookupRes = await fetch(
+          `${baseUrl}/api/admin/payments/rede/lookup?tid=200125000000008014&reference=ORD-801`
+        );
+        const lookupBody = await lookupRes.json();
+        assert.equal(lookupRes.status, 200);
+        assert.equal(lookupBody.byTid?.kind, 'pix');
+        assert.equal(lookupBody.byTid?.pixTxId, 'txid-adm-801');
+        assert.equal(lookupBody.byTid?.pixE2eId, e2eId);
+        assert.equal(lookupBody.localRecord?.pix_tx_id, 'txid-adm-801');
+
+        // 4) Estorno administrativo do PIX revoga apenas o acesso da compra e preserva grant manual (exp 99)
+        const refundRes = await fetch(`${baseUrl}/api/admin/payments/${paymentId}/refund`, {
+          method: 'POST',
+        });
+        const refundBody = await refundRes.json();
+        assert.equal(refundRes.status, 200);
+        assert.equal(refundBody.refund.refundId, 'REF-PIX-801');
+        assert.equal(refundBody.grants_revoked, 1);
+        assert.equal((await checkUserEntitlement(mock.client, 42, 1)).hasValidOrigin, false);
+        assert.equal((await checkUserEntitlement(mock.client, 42, 99)).hasValidOrigin, true);
+      }
+    );
+  });
+});
+
 
 
 

@@ -11,6 +11,19 @@ export interface PaymentGrantRecord {
   origin_id?: number | null;
 }
 
+export interface PixTimelineEventRecord {
+  type: 'created' | 'webhook' | 'poll' | 'admin_sync' | 'lookup' | 'refund' | 'error';
+  event: string;
+  status: string;
+  returnCode?: string | null;
+  returnMessage?: string | null;
+  tid?: string | null;
+  txId?: string | null;
+  e2eId?: string | null;
+  reference?: string | null;
+  timestamp: string;
+}
+
 export interface EnrichedAdminPayment {
   id: number;
   order_id: number;
@@ -35,6 +48,11 @@ export interface EnrichedAdminPayment {
   refund_id?: string | null;
   authorization_code?: string | null;
   nsu?: string | null;
+  pix_tx_id?: string | null;
+  pix_e2e_id?: string | null;
+  pix_expires_at?: string | null;
+  pix_status?: string | null;
+  pix_events?: PixTimelineEventRecord[];
   gateway_response?: Record<string, any> | null;
   order_grants?: PaymentGrantRecord[];
   other_active_grants_count?: number;
@@ -71,9 +89,9 @@ export interface PaymentFilterCriteria {
 
 export function normalizePaymentStatus(status?: string | null): NormalizedPaymentStatus {
   const s = String(status || '').trim().toLowerCase();
-  if (s === 'completed' || s === 'approved' || s === 'paid') return 'completed';
+  if (s === 'completed' || s === 'approved' || s === 'paid' || s === 'concluded' || s === 'settled') return 'completed';
   if (s === 'refunded' || s === 'cancelled' || s === 'canceled') return 'refunded';
-  if (s === 'failed' || s === 'denied' || s === 'declined' || s === 'refused' || s === 'error') return 'failed';
+  if (s === 'failed' || s === 'denied' || s === 'declined' || s === 'refused' || s === 'expired' || s === 'error') return 'failed';
   return 'pending';
 }
 
@@ -136,7 +154,8 @@ export function isPaymentRefundEligible(
       normalizedLive === 'cancelled' ||
       normalizedLive === 'canceled' ||
       normalizedLive === 'denied' ||
-      normalizedLive === 'declined'
+      normalizedLive === 'declined' ||
+      normalizedLive === 'expired'
     ) {
       return false;
     }
@@ -199,6 +218,8 @@ export function filterAdminPayments<T extends {
   reference?: string;
   status?: string | null;
   gateway_transaction_id?: string | null;
+  pix_tx_id?: string | null;
+  pix_e2e_id?: string | null;
   gateway_environment?: string | null;
   is_sandbox?: boolean | null;
   gateway_response?: Record<string, any> | null;
@@ -259,6 +280,8 @@ export function filterAdminPayments<T extends {
       const reference = (p.reference || `ORD-${p.order_id}`).toLowerCase();
       const orderStr = String(p.order_id || '');
       const tid = String(p.gateway_transaction_id || '').toLowerCase();
+      const pixTxId = String(p.pix_tx_id || p.gateway_response?.pix_tx_id || '').toLowerCase();
+      const pixE2eId = String(p.pix_e2e_id || p.gateway_response?.pix_e2e_id || '').toLowerCase();
       const studentName = String(p.user?.name || '').toLowerCase();
       const studentEmail = String(p.user?.email || '').toLowerCase();
       const productTitle = String(p.product_title || '').toLowerCase();
@@ -268,6 +291,8 @@ export function filterAdminPayments<T extends {
         orderStr.includes(searchTerm) ||
         `#${orderStr}`.includes(searchTerm) ||
         tid.includes(searchTerm) ||
+        pixTxId.includes(searchTerm) ||
+        pixE2eId.includes(searchTerm) ||
         studentName.includes(searchTerm) ||
         studentEmail.includes(searchTerm) ||
         productTitle.includes(searchTerm);

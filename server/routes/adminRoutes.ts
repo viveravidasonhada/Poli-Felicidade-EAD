@@ -28,6 +28,10 @@ import {
 } from '../services/payment/idempotency.js';
 import { listPendingReconciliations } from '../services/payment/reconciliation.js';
 import {
+  reconcilePixOrderPayment,
+  parseOrderIdFromReference,
+} from '../services/payment/pixReconciliation.js';
+import {
   SEED_PRODUCTS,
   SEED_OFFERS,
   SEED_COUPONS,
@@ -2046,9 +2050,15 @@ export function createAdminRouter(
 
       if (!sb) {
         const payments = IN_MEMORY_ORDERS
-          .filter(o => o.payment)
-          .map(o => {
-            const p: any = o.payment!;
+          .flatMap(o => {
+            const list: any[] = Array.isArray((o as any).payments) && (o as any).payments.length > 0
+              ? (o as any).payments
+              : o.payment
+                ? [o.payment]
+                : [];
+            return list.map(p => ({ o, p }));
+          })
+          .map(({ o, p }) => {
             const gw = p.gateway_response || {};
             const { env, inferred } = resolveEnvFromGateway(gw);
             const orderGrants = IN_MEMORY_ACCESS_GRANTS.filter(
@@ -2075,7 +2085,7 @@ export function createAdminRouter(
             return {
               ...p,
               order_id: o.id,
-              reference: buildOrderReference(o.id),
+              reference: gw.reference || buildOrderReference(o.id),
               user: o.user || null,
               order_total: o.total_amount,
               order_status: o.status,
@@ -2091,6 +2101,11 @@ export function createAdminRouter(
               refund_id: gw.refundId || gw.refund_id || null,
               authorization_code: gw.authorizationCode || gw.authorization_code || null,
               nsu: gw.nsu || null,
+              pix_tx_id: gw.pix_tx_id || gw.pixTxId || null,
+              pix_e2e_id: gw.pix_e2e_id || gw.pixE2eId || null,
+              pix_expires_at: gw.pix_expires_at || gw.pixExpiresAt || null,
+              pix_status: gw.pix_status || null,
+              pix_events: Array.isArray(gw.pix_events) ? gw.pix_events : [],
               order_grants: orderGrants.map(g => ({
                 id: g.id,
                 experience_id: g.experience_id,
@@ -2158,7 +2173,7 @@ export function createAdminRouter(
 
         return {
           ...p,
-          reference: buildOrderReference(p.order_id),
+          reference: gw.reference || buildOrderReference(p.order_id),
           user: usr || null,
           order_total: ord?.total_amount ?? p.amount,
           order_status: ord?.status || null,
@@ -2174,6 +2189,11 @@ export function createAdminRouter(
           refund_id: gw.refundId || gw.refund_id || null,
           authorization_code: gw.authorizationCode || gw.authorization_code || null,
           nsu: gw.nsu || null,
+          pix_tx_id: gw.pix_tx_id || gw.pixTxId || null,
+          pix_e2e_id: gw.pix_e2e_id || gw.pixE2eId || null,
+          pix_expires_at: gw.pix_expires_at || gw.pixExpiresAt || null,
+          pix_status: gw.pix_status || null,
+          pix_events: Array.isArray(gw.pix_events) ? gw.pix_events : [],
           order_grants: orderGrants.map((g: any) => ({
             id: g.id,
             experience_id: g.experience_id,
@@ -2216,6 +2236,7 @@ export function createAdminRouter(
           ? {
               success: Boolean(tx.success),
               provider: tx.provider || 'rede',
+              kind: tx.kind || undefined,
               environment: tx.environment,
               isSandbox: tx.isSandbox ?? tx.environment !== 'production',
               financialMode:
@@ -2229,6 +2250,9 @@ export function createAdminRouter(
               refundId: tx.refundId || undefined,
               returnCode: tx.returnCode || undefined,
               returnMessage: tx.returnMessage || undefined,
+              pixTxId: tx.pixTxId || undefined,
+              pixE2eId: tx.pixE2eId || undefined,
+              pixExpiresAt: tx.pixExpiresAt || undefined,
               errorCode: tx.errorCode || undefined,
               httpStatus: tx.httpStatus || undefined,
             }
@@ -2241,8 +2265,7 @@ export function createAdminRouter(
 
       const sb = getSupabase();
       let localRecord: any = null;
-      const inferredOrderIdMatch = normalizedReference.match(/^ORD-(\d+)$/i);
-      const inferredOrderId = inferredOrderIdMatch ? Number(inferredOrderIdMatch[1]) : null;
+      const inferredOrderId = parseOrderIdFromReference(normalizedReference);
 
       if (sb) {
         let localPayment: any = null;
@@ -2276,10 +2299,16 @@ export function createAdminRouter(
               product_title: ord?.product_title_snapshot || ord?.offer_title_snapshot || null,
               total_amount: ord ? Number(ord.total_amount) : paymentRow ? Number(paymentRow.amount) : null,
               payment_id: paymentRow?.id || null,
+              payment_method: paymentRow?.payment_method || null,
               payment_status: paymentRow?.status || null,
               gateway_transaction_id: paymentRow?.gateway_transaction_id || null,
               return_code: gw.returnCode || gw.return_code || null,
               refund_id: gw.refundId || gw.refund_id || null,
+              pix_tx_id: gw.pix_tx_id || gw.pixTxId || null,
+              pix_e2e_id: gw.pix_e2e_id || gw.pixE2eId || null,
+              pix_expires_at: gw.pix_expires_at || gw.pixExpiresAt || null,
+              pix_status: gw.pix_status || null,
+              pix_events: Array.isArray(gw.pix_events) ? gw.pix_events : [],
               paid_at: paymentRow?.paid_at || null,
               refunded_at: paymentRow?.refunded_at || null,
               active_grants_count: (grants || []).filter((g: any) => g.status === 'active').length,
@@ -2299,25 +2328,38 @@ export function createAdminRouter(
         const memOrder = IN_MEMORY_ORDERS.find(
           o =>
             (inferredOrderId && Number(o.id) === inferredOrderId) ||
-            (rawTid && o.payment?.gateway_transaction_id === rawTid)
+            (rawTid &&
+              (o.payment?.gateway_transaction_id === rawTid ||
+                (Array.isArray((o as any).payments) &&
+                  (o as any).payments.some((p: any) => p.gateway_transaction_id === rawTid))))
         );
         if (memOrder) {
           const grants = IN_MEMORY_ACCESS_GRANTS.filter(
             g => g.origin_type === 'purchase' && Number(g.origin_id) === Number(memOrder.id)
           );
-          const gw = (memOrder.payment as any)?.gateway_response || {};
+          const matchedPay =
+            (rawTid && Array.isArray((memOrder as any).payments)
+              ? (memOrder as any).payments.find((p: any) => p.gateway_transaction_id === rawTid)
+              : null) || memOrder.payment;
+          const gw = (matchedPay as any)?.gateway_response || {};
           localRecord = {
             order_id: memOrder.id,
             order_status: memOrder.status,
             product_title: (memOrder as any).product_title_snapshot || (memOrder as any).offer_title_snapshot || null,
             total_amount: Number(memOrder.total_amount),
-            payment_id: memOrder.payment?.id || null,
-            payment_status: memOrder.payment?.status || null,
-            gateway_transaction_id: memOrder.payment?.gateway_transaction_id || null,
+            payment_id: matchedPay?.id || null,
+            payment_method: matchedPay?.payment_method || null,
+            payment_status: matchedPay?.status || null,
+            gateway_transaction_id: matchedPay?.gateway_transaction_id || null,
             return_code: gw.returnCode || gw.return_code || null,
             refund_id: gw.refundId || gw.refund_id || null,
-            paid_at: memOrder.payment?.paid_at || null,
-            refunded_at: (memOrder.payment as any)?.refunded_at || null,
+            pix_tx_id: gw.pix_tx_id || gw.pixTxId || null,
+            pix_e2e_id: gw.pix_e2e_id || gw.pixE2eId || null,
+            pix_expires_at: gw.pix_expires_at || gw.pixExpiresAt || null,
+            pix_status: gw.pix_status || null,
+            pix_events: Array.isArray(gw.pix_events) ? gw.pix_events : [],
+            paid_at: matchedPay?.paid_at || null,
+            refunded_at: (matchedPay as any)?.refunded_at || null,
             active_grants_count: grants.filter(g => g.status === 'active').length,
             revoked_grants_count: grants.filter(g => g.status === 'revoked').length,
             grants: grants.map(g => ({
@@ -2370,6 +2412,48 @@ export function createAdminRouter(
       });
     } catch (err: any) {
       res.status(err?.statusCode || 500).json({ error: err?.message || 'Erro ao consultar transação na Rede.' });
+    }
+  });
+
+  router.post('/payments/:id/sync-pix', requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const paymentId = Number(req.params.id);
+      if (!Number.isInteger(paymentId) || paymentId <= 0) {
+        return res.status(400).json({ error: 'ID de pagamento inválido.' });
+      }
+      const sb = getSupabase();
+      const outcome = await reconcilePixOrderPayment({
+        sb,
+        redeService,
+        idempotencyService,
+        paymentId,
+        source: 'admin_sync',
+      });
+
+      return res.status(outcome.httpStatus).json({
+        success: outcome.ok,
+        order_id: outcome.orderId || null,
+        payment_id: outcome.paymentId || paymentId,
+        reference: outcome.reference || null,
+        order_status: outcome.orderStatus || null,
+        payment_status: outcome.paymentStatus || null,
+        pix_status: outcome.pixStatus,
+        already_confirmed: Boolean(outcome.alreadyConfirmed),
+        locally_expired: Boolean(outcome.locallyExpired),
+        transaction_id: outcome.tid || null,
+        tx_id: outcome.txId || null,
+        e2e_id: outcome.e2eId || null,
+        return_code: outcome.returnCode || null,
+        return_message: outcome.returnMessage || null,
+        pix_expires_at: outcome.pixExpiresAt || null,
+        pix_events: outcome.pixEvents || [],
+        granted_experiences: outcome.grantedExperiences || [],
+        grants_revoked: outcome.grantsRevoked ?? 0,
+        code: outcome.code,
+        message: outcome.message,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 500).json({ error: err?.message || 'Erro ao sincronizar status PIX na Rede.' });
     }
   });
 
@@ -2532,18 +2616,27 @@ export function createAdminRouter(
         });
       }
 
-      const order = IN_MEMORY_ORDERS.find(o => o.payment && o.payment.id === paymentId);
-      if (!order || !order.payment) return res.status(404).json({ error: 'Pagamento não encontrado' });
+      const order = IN_MEMORY_ORDERS.find(
+        o =>
+          (o.payment && o.payment.id === paymentId) ||
+          (Array.isArray((o as any).payments) && (o as any).payments.some((p: any) => p.id === paymentId))
+      );
+      const memPayment =
+        order &&
+        ((Array.isArray((order as any).payments) &&
+          (order as any).payments.find((p: any) => p.id === paymentId)) ||
+          (order.payment?.id === paymentId ? order.payment : null));
+      if (!order || !memPayment) return res.status(404).json({ error: 'Pagamento não encontrado' });
 
-      if (order.payment.status === 'refunded') {
+      if (memPayment.status === 'refunded') {
         return res.status(400).json({ error: 'Este pagamento já foi estornado anteriormente.' });
       }
-      if (order.payment.status !== 'completed') {
-        return res.status(400).json({ error: `Apenas pagamentos concluídos podem ser estornados (status atual: ${order.payment.status}).` });
+      if (memPayment.status !== 'completed') {
+        return res.status(400).json({ error: `Apenas pagamentos concluídos podem ser estornados (status atual: ${memPayment.status}).` });
       }
 
-      const tid = typeof order.payment.gateway_transaction_id === 'string'
-        ? order.payment.gateway_transaction_id.trim()
+      const tid = typeof memPayment.gateway_transaction_id === 'string'
+        ? memPayment.gateway_transaction_id.trim()
         : '';
       if (!tid) {
         return res.status(400).json({
@@ -2567,13 +2660,13 @@ export function createAdminRouter(
               returnCode: preCheck.returnCode || '359',
               returnMessage: 'Transação já constava estornada/cancelada na Rede; estado local sincronizado.',
             }
-          : await redeService.refundTransaction(tid, order.payment.amount);
+          : await redeService.refundTransaction(tid, memPayment.amount);
 
       if (refundResult.success) {
-        order.payment.status = 'refunded';
-        (order.payment as any).refunded_at = new Date().toISOString();
-        (order.payment as any).gateway_response = {
-          ...((order.payment as any).gateway_response || {}),
+        memPayment.status = 'refunded';
+        (memPayment as any).refunded_at = new Date().toISOString();
+        (memPayment as any).gateway_response = {
+          ...((memPayment as any).gateway_response || {}),
           provider: refundResult.provider || 'rede',
           environment: refundResult.environment,
           isSandbox: refundResult.isSandbox,
@@ -2585,6 +2678,9 @@ export function createAdminRouter(
           returnCode: refundResult.returnCode || null,
           returnMessage: refundResult.returnMessage || null,
         };
+        if (order.payment && order.payment.id === memPayment.id) {
+          order.payment = memPayment;
+        }
         order.status = 'refunded';
         order.updated_at = new Date().toISOString();
 
@@ -2602,7 +2698,7 @@ export function createAdminRouter(
           entityId: paymentId,
           details: {
             order_id: order.id,
-            amount: order.payment.amount,
+            amount: memPayment.amount,
             tid,
             refund_id: refundResult.refundId || null,
             return_code: refundResult.returnCode || null,

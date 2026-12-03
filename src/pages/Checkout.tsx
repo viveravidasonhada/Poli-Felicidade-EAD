@@ -13,6 +13,7 @@ import {
   AlertCircle,
   Clock,
   Layers,
+  RefreshCw,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { User } from '../App';
@@ -42,7 +43,9 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
   const [loadError, setLoadError] = useState('');
   const [checkoutError, setCheckoutError] = useState('');
   const [processing, setProcessing] = useState(false);
-  const [confirmingPix, setConfirmingPix] = useState(false);
+  const [checkingPixStatus, setCheckingPixStatus] = useState(false);
+  const [regeneratingPix, setRegeneratingPix] = useState(false);
+  const [pendingOrderId, setPendingOrderId] = useState<number | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<CommercialPaymentMethod>('credit_card');
   const [paymentCapabilities, setPaymentCapabilities] = useState<PaymentCapabilities>(
     DEFAULT_FAIL_CLOSED_CAPABILITIES
@@ -72,8 +75,10 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
     installments: 1,
   });
 
-  // Pix state
+  // Pix state (e.Rede v2)
   const [pixResult, setPixResult] = useState<any | null>(null);
+  const [pixPollError, setPixPollError] = useState('');
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [copiedPix, setCopiedPix] = useState(false);
 
   // Success state
@@ -122,6 +127,8 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
       setAppliedCoupon(null);
       setCouponError('');
       setPixResult(null);
+      setPixPollError('');
+      setPendingOrderId(null);
 
       try {
         if (offerId) {
@@ -237,6 +244,8 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
     setAppliedCoupon(null);
     setCouponError('');
     setPixResult(null);
+    setPixPollError('');
+    setPendingOrderId(null);
     setCheckoutError('');
     if (Array.isArray(offer.experiences) && offer.experiences.length > 0) {
       setIncludedExperiences(offer.experiences);
@@ -304,6 +313,9 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
 
       if (data.valid) {
         setAppliedCoupon(data);
+        setPendingOrderId(null);
+        setPixResult(null);
+        setPixPollError('');
       } else {
         setCouponError(data.message || 'Cupom inválido ou não aplicável');
         setAppliedCoupon(null);
@@ -315,29 +327,157 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
     }
   };
 
-  const handleCopyPix = () => {
+  const handleCopyPix = async () => {
     if (!pixResult?.pix_qr_code_text) return;
-    navigator.clipboard.writeText(pixResult.pix_qr_code_text);
-    setCopiedPix(true);
-    setTimeout(() => setCopiedPix(false), 3000);
-  };
-
-  const handleConfirmSandboxPix = async () => {
-    if (!pixResult?.order_id || confirmingPix) return;
-    setConfirmingPix(true);
-    setCheckoutError('');
     try {
-      const result = await apiFetch<any>(`/api/checkout/orders/${pixResult.order_id}/confirm-sandbox-pix`, {
-        method: 'POST',
-      });
-      setSuccessResult(result);
-      setPixResult(null);
-    } catch (err: any) {
-      setCheckoutError(err?.message || 'Erro ao confirmar pagamento PIX no Sandbox.');
-    } finally {
-      setConfirmingPix(false);
+      await navigator.clipboard.writeText(pixResult.pix_qr_code_text);
+      setCopiedPix(true);
+      setTimeout(() => setCopiedPix(false), 3000);
+    } catch {
+      setPixPollError('Não foi possível copiar automaticamente. Selecione e copie o código manualmente.');
     }
   };
+
+  const applyPixStatusPayload = (data: any) => {
+    if (!data) return;
+    if (data.status === 'paid' || data.pix_status === 'approved') {
+      setSuccessResult(data);
+      setPixResult(null);
+      setPixPollError('');
+      if (user) {
+        onLogin(user);
+      }
+      return;
+    }
+
+    setPixPollError('');
+    setPixResult((prev: any) => {
+      if (!prev) return data;
+      return {
+        ...prev,
+        ...data,
+        pix_qr_code: data.pix_qr_code || prev.pix_qr_code,
+        pix_qr_code_text: data.pix_qr_code_text || prev.pix_qr_code_text,
+        pix_expires_at: data.pix_expires_at || prev.pix_expires_at,
+        amount: data.amount ?? prev.amount,
+      };
+    });
+  };
+
+  const handleCheckPixStatus = async (silent = false) => {
+    if (!pixResult?.order_id) return;
+    if (!silent) {
+      setCheckingPixStatus(true);
+      setCheckoutError('');
+    }
+    try {
+      const token = getStoredAuthToken();
+      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+      const data = silent
+        ? await apiFetch<any>(`/api/checkout/orders/${pixResult.order_id}/pix-status`, { headers })
+        : await apiFetch<any>(`/api/checkout/orders/${pixResult.order_id}/sync-pix`, {
+            method: 'POST',
+            headers,
+          });
+      applyPixStatusPayload(data);
+    } catch (err: any) {
+      const msg =
+        err?.message || 'Erro temporário de comunicação com a e.Rede ao consultar o status do PIX.';
+      setPixPollError(msg);
+      if (!silent) {
+        setCheckoutError(msg);
+      }
+    } finally {
+      if (!silent) {
+        setCheckingPixStatus(false);
+      }
+    }
+  };
+
+  const handleRegeneratePix = async () => {
+    if (!pixResult?.order_id || regeneratingPix) return;
+    setRegeneratingPix(true);
+    setCheckoutError('');
+    setPixPollError('');
+    try {
+      const token = getStoredAuthToken();
+      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+      const payData = await apiFetch<any>('/api/checkout/pay', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          orderId: pixResult.order_id,
+          paymentMethod: 'pix',
+          forceNewQr: true,
+          customerData: user
+            ? { name: user.name, email: user.email }
+            : { name: formData.name, email: formData.email },
+        }),
+      });
+      if (payData.status === 'paid' || payData.pix_status === 'approved') {
+        setSuccessResult(payData);
+        setPixResult(null);
+        if (user) onLogin(user);
+      } else {
+        setPixResult(payData);
+      }
+    } catch (err: any) {
+      setCheckoutError(err?.message || 'Não foi possível gerar um novo QR Code PIX na Rede.');
+    } finally {
+      setRegeneratingPix(false);
+    }
+  };
+
+  // Cronômetro em tempo real para validade do QR Code PIX
+  useEffect(() => {
+    if (!pixResult?.pix_expires_at || pixResult?.pix_status !== 'pending') return;
+    setNowTick(Date.now());
+    const timer = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [pixResult?.pix_expires_at, pixResult?.pix_status]);
+
+  // Polling automático de contingência enquanto PIX estiver pendente
+  useEffect(() => {
+    if (!pixResult?.order_id || pixResult?.pix_status !== 'pending' || successResult) return;
+    const pollId = window.setInterval(() => {
+      handleCheckPixStatus(true);
+    }, 5000);
+    return () => window.clearInterval(pollId);
+  }, [pixResult?.order_id, pixResult?.pix_status, successResult]);
+
+  // Verificação imediata no limite da expiração local caso liquidação tenha ocorrido no último segundo
+  const boundarySyncTriggeredRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!pixResult?.order_id || !pixResult?.pix_expires_at || pixResult?.pix_status !== 'pending') return;
+    const expiresMs = Date.parse(pixResult.pix_expires_at);
+    const key = `${pixResult.order_id}:${pixResult.transaction_id || ''}`;
+    if (!Number.isNaN(expiresMs) && nowTick >= expiresMs && boundarySyncTriggeredRef.current !== key) {
+      boundarySyncTriggeredRef.current = key;
+      handleCheckPixStatus(true);
+    }
+  }, [nowTick, pixResult?.order_id, pixResult?.pix_expires_at, pixResult?.pix_status, pixResult?.transaction_id]);
+
+  const pixCountdownInfo = useMemo(() => {
+    if (!pixResult?.pix_expires_at) return { expired: false, label: '' };
+    const expiresMs = Date.parse(pixResult.pix_expires_at);
+    if (Number.isNaN(expiresMs)) return { expired: false, label: '' };
+    const diffSec = Math.max(0, Math.floor((expiresMs - nowTick) / 1000));
+    const hours = Math.floor(diffSec / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    const secs = diffSec % 60;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const label = hours > 0 ? `${pad(hours)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+    return { expired: diffSec <= 0, label };
+  }, [pixResult?.pix_expires_at, nowTick]);
+
+  const effectivePixStatus: string = useMemo(() => {
+    if (!pixResult) return 'pending';
+    const raw = String(pixResult.pix_status || 'pending').toLowerCase();
+    if (raw === 'pending' && pixCountdownInfo.expired) return 'expired';
+    return raw;
+  }, [pixResult, pixCountdownInfo.expired]);
 
   const handlePurchase = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -392,23 +532,28 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
             authHeaders['Authorization'] = `Bearer ${activeToken}`;
           }
 
-          const orderData = await apiFetch<any>('/api/checkout/create-order', {
-            method: 'POST',
-            headers: authHeaders,
-            body: JSON.stringify({
-              offerId: selectedOffer?.id,
-              productId: product?.id,
-              couponCode: appliedCoupon?.coupon?.code || null,
-              paymentMethod: submittedMethod,
-              installments: submittedMethod === 'pix' ? 1 : cardPayloadSnapshot?.installments || 1,
-            }),
-          });
+          let targetOrderId = pendingOrderId;
+          if (!targetOrderId) {
+            const orderData = await apiFetch<any>('/api/checkout/create-order', {
+              method: 'POST',
+              headers: authHeaders,
+              body: JSON.stringify({
+                offerId: selectedOffer?.id,
+                productId: product?.id,
+                couponCode: appliedCoupon?.coupon?.code || null,
+                paymentMethod: submittedMethod,
+                installments: submittedMethod === 'pix' ? 1 : cardPayloadSnapshot?.installments || 1,
+              }),
+            });
+            targetOrderId = orderData.id;
+            setPendingOrderId(orderData.id);
+          }
 
           const payData = await apiFetch<any>('/api/checkout/pay', {
             method: 'POST',
             headers: authHeaders,
             body: JSON.stringify({
-              orderId: orderData.id,
+              orderId: targetOrderId,
               paymentMethod: submittedMethod,
               cardData: cardPayloadSnapshot,
               customerData: {
@@ -420,8 +565,13 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
 
           if (submittedMethod === 'pix' && payData.status === 'pending') {
             setPixResult(payData);
+            setPixPollError('');
           } else {
             setSuccessResult(payData);
+            setPixResult(null);
+            if (activeUser) {
+              onLogin(activeUser);
+            }
           }
         } catch (err: any) {
           const baseMessage = err?.message || 'Não foi possível concluir o pagamento. Verifique seus dados.';
@@ -837,48 +987,178 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                       </div>
                     </div>
                   ) : (
-                    <div className="p-6 bg-slate-50 rounded-3xl border border-slate-200 text-center space-y-4">
+                    <div className="p-6 bg-slate-50 rounded-3xl border border-slate-200 text-center space-y-5">
                       {pixResult ? (
                         <div className="space-y-4">
-                          {pixResult.pix_qr_code && (
-                            <img
-                              src={pixResult.pix_qr_code}
-                              alt="QR Code PIX"
-                              className="w-48 h-48 mx-auto rounded-2xl shadow-sm bg-white p-2"
-                            />
-                          )}
-                          <div className="space-y-2">
-                            <p className="text-xs text-slate-600 font-medium">
-                              Copie a chave PIX abaixo para pagar no seu banco:
-                            </p>
-                            <div className="flex items-center gap-2">
-                              <input
-                                type="text"
-                                readOnly
-                                value={pixResult.pix_qr_code_text || ''}
-                                className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-mono text-slate-500"
-                              />
-                              <button
-                                type="button"
-                                onClick={handleCopyPix}
-                                className="px-4 py-2.5 bg-brand-primary text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0"
-                              >
-                                {copiedPix ? <Check size={14} /> : <Copy size={14} />}
-                                {copiedPix ? 'Copiado!' : 'Copiar'}
-                              </button>
+                          {/* Cabeçalho de status e validade */}
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-left bg-white p-3.5 rounded-2xl border border-slate-200">
+                            <div className="space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span
+                                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border ${
+                                    effectivePixStatus === 'expired'
+                                      ? 'bg-amber-100 text-amber-800 border-amber-200'
+                                      : effectivePixStatus === 'cancelled' || effectivePixStatus === 'denied'
+                                        ? 'bg-rose-100 text-rose-800 border-rose-200'
+                                        : 'bg-sky-100 text-sky-800 border-sky-200'
+                                  }`}
+                                >
+                                  {effectivePixStatus === 'expired'
+                                    ? 'QR Code Expirado'
+                                    : effectivePixStatus === 'cancelled'
+                                      ? 'Cobrança Cancelada'
+                                      : effectivePixStatus === 'denied'
+                                        ? 'Cobrança Recusada'
+                                        : 'Aguardando Pagamento PIX'}
+                                </span>
+                                {pixResult.is_sandbox && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                    Sandbox e.Rede
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-xs font-bold text-slate-800 font-display tabular-nums pt-1">
+                                Valor: R${' '}
+                                {Number(pixResult.amount ?? finalPrice).toLocaleString('pt-BR', {
+                                  minimumFractionDigits: 2,
+                                })}
+                              </div>
+                              {pixResult.reference && (
+                                <div className="text-[10px] font-mono text-slate-400">
+                                  Pedido #{pixResult.order_id} · Ref: {pixResult.reference}
+                                  {pixResult.transaction_id ? ` · TID: ${pixResult.transaction_id}` : ''}
+                                </div>
+                              )}
                             </div>
+
+                            {pixResult.pix_expires_at && (
+                              <div className="text-right tabular-nums">
+                                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                  {effectivePixStatus === 'pending' ? 'Expira em' : 'Expiração'}
+                                </div>
+                                {effectivePixStatus === 'pending' && pixCountdownInfo.label && (
+                                  <div className="text-base font-bold font-mono text-brand-secondary">
+                                    {pixCountdownInfo.label}
+                                  </div>
+                                )}
+                                <div className="text-[10px] text-slate-500">
+                                  {new Date(pixResult.pix_expires_at).toLocaleString('pt-BR', {
+                                    day: '2-digit',
+                                    month: '2-digit',
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </div>
+                              </div>
+                            )}
                           </div>
 
-                          {paymentCapabilities.pix_sandbox_confirmation && (
-                            <div className="pt-3 border-t border-slate-200">
-                              <button
-                                type="button"
-                                onClick={handleConfirmSandboxPix}
-                                disabled={confirmingPix}
-                                className="w-full py-3.5 px-5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl text-xs font-bold font-display transition-all shadow-sm disabled:opacity-50"
-                              >
-                                {confirmingPix ? 'Confirmando pagamento...' : 'Já paguei o PIX (Confirmar no Sandbox)'}
-                              </button>
+                          {effectivePixStatus === 'pending' ? (
+                            <>
+                              {pixResult.pix_qr_code ? (
+                                <img
+                                  src={pixResult.pix_qr_code}
+                                  alt="QR Code PIX oficial e.Rede"
+                                  className="w-52 h-52 mx-auto rounded-2xl shadow-sm bg-white p-2 border border-slate-200"
+                                />
+                              ) : (
+                                <div className="p-4 rounded-2xl bg-white border border-slate-200 text-xs text-slate-600">
+                                  Imagem do QR Code indisponível; utilize o código <strong>PIX Copia e Cola</strong> abaixo no aplicativo do seu banco.
+                                </div>
+                              )}
+
+                              <div className="space-y-2 text-left">
+                                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider font-display">
+                                  PIX Copia e Cola
+                                </label>
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="text"
+                                    readOnly
+                                    value={pixResult.pix_qr_code_text || ''}
+                                    className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-mono text-slate-600"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={handleCopyPix}
+                                    className="px-4 py-2.5 bg-brand-primary text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 hover:bg-brand-primary/90 transition-all"
+                                  >
+                                    {copiedPix ? <Check size={14} /> : <Copy size={14} />}
+                                    {copiedPix ? 'Copiado!' : 'Copiar'}
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="p-3.5 rounded-2xl bg-white border border-slate-200 text-left text-xs text-slate-600 space-y-1">
+                                <div className="font-bold text-slate-800 font-display">
+                                  Como pagar pelo aplicativo do seu banco:
+                                </div>
+                                <p className="leading-relaxed">
+                                  Abra o aplicativo do seu banco, acesse a área <strong>PIX</strong>, escolha{' '}
+                                  <strong>Ler QR Code</strong> ou <strong>PIX Copia e Cola</strong> e confirme o pagamento de{' '}
+                                  <strong>
+                                    R${' '}
+                                    {Number(pixResult.amount ?? finalPrice).toLocaleString('pt-BR', {
+                                      minimumFractionDigits: 2,
+                                    })}
+                                  </strong>
+                                  . Esta tela atualiza automaticamente assim que a Rede confirmar a liquidação.
+                                </p>
+                              </div>
+
+                              {pixPollError && (
+                                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs text-left">
+                                  {pixPollError}
+                                </div>
+                              )}
+
+                              <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleCheckPixStatus(false)}
+                                  disabled={checkingPixStatus}
+                                  className="px-5 py-3 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl text-xs font-bold font-display transition-all inline-flex items-center gap-2 disabled:opacity-50"
+                                >
+                                  <RefreshCw size={14} className={checkingPixStatus ? 'animate-spin' : ''} />
+                                  {checkingPixStatus ? 'Consultando e.Rede...' : 'Verificar pagamento agora'}
+                                </button>
+                              </div>
+                            </>
+                          ) : (
+                            <div className="p-5 rounded-2xl bg-white border border-amber-200 space-y-3 text-center">
+                              <AlertCircle size={28} className="text-amber-600 mx-auto" />
+                              <div className="space-y-1">
+                                <p className="text-sm font-bold text-slate-900 font-display">
+                                  {effectivePixStatus === 'cancelled'
+                                    ? 'Esta cobrança PIX foi cancelada.'
+                                    : effectivePixStatus === 'denied'
+                                      ? 'Esta cobrança PIX não pôde ser concluída.'
+                                      : 'O prazo deste QR Code PIX expirou.'}
+                                </p>
+                                <p className="text-xs text-slate-500">
+                                  Se você acabou de pagar nos últimos instantes, clique em verificar antes de gerar um novo código. Caso contrário, gere um novo QR Code para o mesmo pedido ou escolha pagar com cartão de crédito.
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleCheckPixStatus(false)}
+                                  disabled={checkingPixStatus || regeneratingPix}
+                                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-bold font-display inline-flex items-center gap-1.5 disabled:opacity-50"
+                                >
+                                  <RefreshCw size={13} className={checkingPixStatus ? 'animate-spin' : ''} />
+                                  Verificar se foi pago
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={handleRegeneratePix}
+                                  disabled={regeneratingPix || checkingPixStatus}
+                                  className="px-5 py-2.5 bg-brand-primary hover:bg-brand-primary/90 text-white rounded-xl text-xs font-bold font-display inline-flex items-center gap-1.5 disabled:opacity-50"
+                                >
+                                  <QrCode size={14} />
+                                  {regeneratingPix ? 'Gerando novo QR Code...' : 'Gerar novo QR Code PIX'}
+                                </button>
+                              </div>
                             </div>
                           )}
                         </div>
@@ -886,9 +1166,11 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                         <div className="py-6 space-y-2">
                           <QrCode size={36} className="text-brand-primary mx-auto" />
                           <p className="text-sm font-bold text-slate-800 font-display">
-                            O QR Code PIX será gerado ao clicar em Confirmar
+                            O QR Code PIX oficial e.Rede será gerado ao clicar em Confirmar
                           </p>
-                          <p className="text-xs text-slate-500">Liberação instantânea após a confirmação.</p>
+                          <p className="text-xs text-slate-500">
+                            Liberação automática do acesso logo após a liquidação bancária.
+                          </p>
                         </div>
                       )}
                     </div>
@@ -1024,12 +1306,16 @@ export default function Checkout({ user, onLogin }: { user: User | null; onLogin
                 <button
                   type="button"
                   onClick={handlePurchase}
-                  disabled={processing || Boolean(pixResult)}
+                  disabled={
+                    processing ||
+                    regeneratingPix ||
+                    (paymentMethod === 'pix' && Boolean(pixResult) && effectivePixStatus === 'pending')
+                  }
                   className="w-full py-5 bg-brand-primary text-white rounded-2xl font-bold text-base hover:bg-brand-primary/90 transition-all shadow-xl shadow-brand-primary/20 flex items-center justify-center gap-2 font-display disabled:opacity-50"
                 >
                   {processing ? (
                     <span>Processando na Rede...</span>
-                  ) : pixResult ? (
+                  ) : paymentMethod === 'pix' && pixResult && effectivePixStatus === 'pending' ? (
                     <span>PIX Gerado · Aguardando Pagamento</span>
                   ) : (
                     <>

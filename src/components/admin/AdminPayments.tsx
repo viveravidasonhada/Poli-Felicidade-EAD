@@ -15,6 +15,7 @@ import {
   Ban,
   FlaskConical,
   Building2,
+  QrCode,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { apiFetch } from '../../lib/api';
@@ -33,6 +34,7 @@ import {
 
 interface RedeLookupTransactionSummary {
   success: boolean;
+  kind?: 'credit' | 'debit' | 'pix';
   environment: 'sandbox' | 'production';
   isSandbox: boolean;
   financialMode?: string;
@@ -45,6 +47,9 @@ interface RedeLookupTransactionSummary {
   refundId?: string;
   returnCode?: string;
   returnMessage?: string;
+  pixTxId?: string;
+  pixE2eId?: string;
+  pixExpiresAt?: string;
   errorCode?: string;
 }
 
@@ -69,10 +74,15 @@ interface RedeLookupResponse {
     product_title?: string | null;
     total_amount: number | null;
     payment_id: number | null;
+    payment_method?: string | null;
     payment_status: string | null;
     gateway_transaction_id: string | null;
     return_code?: string | null;
     refund_id?: string | null;
+    pix_tx_id?: string | null;
+    pix_e2e_id?: string | null;
+    pix_expires_at?: string | null;
+    pix_status?: string | null;
     paid_at?: string | null;
     refunded_at?: string | null;
     active_grants_count: number;
@@ -100,14 +110,24 @@ interface RefundOutcome {
   preservedOtherGrants: number;
 }
 
-function getStatusBadge(status?: string | null): { label: string; className: string } {
+function getStatusBadge(status?: string | null, pixStatus?: string | null): { label: string; className: string } {
   const norm = normalizePaymentStatus(status);
+  const pixSub = String(pixStatus || '').trim().toLowerCase();
   switch (norm) {
     case 'completed':
       return { label: 'Aprovado', className: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
     case 'refunded':
+      if (pixSub === 'cancelled' || pixSub === 'canceled') {
+        return { label: 'Cancelado', className: 'bg-slate-100 text-slate-700 border-slate-300' };
+      }
       return { label: 'Estornado', className: 'bg-purple-100 text-purple-800 border-purple-200' };
     case 'failed':
+      if (pixSub === 'expired') {
+        return { label: 'Expirado', className: 'bg-amber-100 text-amber-800 border-amber-200' };
+      }
+      if (pixSub === 'cancelled' || pixSub === 'canceled') {
+        return { label: 'Cancelado', className: 'bg-slate-100 text-slate-700 border-slate-300' };
+      }
       return { label: 'Recusado', className: 'bg-rose-100 text-rose-800 border-rose-200' };
     default:
       return { label: 'Pendente', className: 'bg-amber-100 text-amber-800 border-amber-200' };
@@ -132,9 +152,9 @@ function doesRedeStatusMatchLocal(localStatus: string | null | undefined, redeSt
   if (!redeStatus) return null;
   const normLocal = normalizePaymentStatus(localStatus);
   const s = redeStatus.trim().toLowerCase();
-  if (normLocal === 'completed') return s === 'approved' || s === 'captured';
+  if (normLocal === 'completed') return s === 'approved' || s === 'captured' || s === 'paid' || s === 'concluded' || s === 'settled';
   if (normLocal === 'refunded') return s === 'refunded' || s === 'cancelled' || s === 'canceled';
-  if (normLocal === 'failed') return s === 'denied' || s === 'declined' || s === 'error';
+  if (normLocal === 'failed') return s === 'denied' || s === 'declined' || s === 'expired' || s === 'error';
   if (normLocal === 'pending') return s === 'pending';
   return null;
 }
@@ -172,6 +192,7 @@ export default function AdminPayments() {
   const [refundPrecheckResult, setRefundPrecheckResult] = useState<RedeLookupResponse | null>(null);
   const [refundConfirmedCheck, setRefundConfirmedCheck] = useState(false);
   const [processingRefundId, setProcessingRefundId] = useState<number | null>(null);
+  const [syncingPixId, setSyncingPixId] = useState<number | null>(null);
   const [refundOutcome, setRefundOutcome] = useState<RefundOutcome | null>(null);
   const [refundError, setRefundError] = useState<string | null>(null);
 
@@ -279,6 +300,27 @@ export default function AdminPayments() {
       setDetailLookupError(err?.message || 'Erro ao consultar transação na API e.Rede v2.');
     } finally {
       setDetailLookupLoading(false);
+    }
+  };
+
+  const handleSyncPix = async (payment: EnrichedAdminPayment) => {
+    setSyncingPixId(payment.id);
+    setDetailLookupError(null);
+    try {
+      const data = await apiFetch<any>(`/api/admin/payments/${payment.id}/sync-pix`, {
+        method: 'POST',
+      });
+      await loadPayments();
+      if (selectedPayment?.id === payment.id) {
+        await runDetailLookup('both');
+      }
+      showBanner('success', data?.message || `Status PIX sincronizado (${data?.pix_status || 'atualizado'}).`);
+    } catch (err: any) {
+      const msg = err?.message || 'Erro ao sincronizar PIX na e.Rede v2.';
+      setDetailLookupError(msg);
+      showBanner('error', msg);
+    } finally {
+      setSyncingPixId(null);
     }
   };
 
@@ -619,6 +661,8 @@ export default function AdminPayments() {
                         <span>Status: <strong>{directLookupResult.byTid.status}</strong></span>
                         <span>TID: {directLookupResult.byTid.transactionId}</span>
                         {directLookupResult.byTid.reference ? <span>Ref: {directLookupResult.byTid.reference}</span> : null}
+                        {directLookupResult.byTid.pixTxId ? <span>txId: {directLookupResult.byTid.pixTxId}</span> : null}
+                        {directLookupResult.byTid.pixE2eId ? <span>E2E: {directLookupResult.byTid.pixE2eId}</span> : null}
                         {directLookupResult.byTid.returnCode ? <span>Código: {directLookupResult.byTid.returnCode}</span> : null}
                         {directLookupResult.byTid.authorizationCode ? <span>Auth: {directLookupResult.byTid.authorizationCode}</span> : null}
                         {directLookupResult.byTid.nsu ? <span>NSU: {directLookupResult.byTid.nsu}</span> : null}
@@ -639,6 +683,9 @@ export default function AdminPayments() {
                         <div className="font-mono text-[11px] text-slate-700 flex flex-wrap gap-x-4 gap-y-1">
                           <span>Status: <strong>{directLookupResult.byReference.transaction.status}</strong></span>
                           <span>TID: {directLookupResult.byReference.transaction.transactionId}</span>
+                          {directLookupResult.byReference.transaction.pixTxId ? (
+                            <span>txId: {directLookupResult.byReference.transaction.pixTxId}</span>
+                          ) : null}
                           {directLookupResult.byReference.transaction.returnCode ? (
                             <span>Código: {directLookupResult.byReference.transaction.returnCode}</span>
                           ) : null}
@@ -702,7 +749,7 @@ export default function AdminPayments() {
             <Search size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
-              placeholder="Buscar por aluna, e-mail, nº pedido, ORD-... ou TID"
+              placeholder="Buscar por aluna, e-mail, nº pedido, ORD-..., TID, txId ou E2E"
               value={searchTerm}
               onChange={e => setSearchTerm(e.target.value)}
               className="w-full pl-9 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs outline-none focus:border-brand-secondary"
@@ -792,7 +839,9 @@ export default function AdminPayments() {
               {filteredPayments.map(payment => {
                 const env = resolvePaymentEnvironment(payment);
                 const envBadge = getEnvironmentBadge(env);
-                const statusBadge = getStatusBadge(payment.status);
+                const pixSubStatus = payment.pix_status || payment.gateway_response?.pix_status || null;
+                const pixTxId = payment.pix_tx_id || payment.gateway_response?.pix_tx_id || null;
+                const statusBadge = getStatusBadge(payment.status, pixSubStatus);
                 const eligible = isPaymentRefundEligible(payment);
                 const txDate = payment.paid_at || payment.created_at;
                 const reference = payment.reference || `ORD-${payment.order_id}`;
@@ -861,6 +910,11 @@ export default function AdminPayments() {
                       <div className="font-mono text-[11px] font-semibold text-slate-700 break-all max-w-[175px]">
                         {payment.gateway_transaction_id || 'Sem TID registrado'}
                       </div>
+                      {pixTxId && (
+                        <div className="font-mono text-[10px] text-slate-400 break-all max-w-[175px] mt-0.5">
+                          txId: {pixTxId}
+                        </div>
+                      )}
                       <div className="mt-1">
                         <span className={`inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold border ${envBadge.className}`}>
                           {envBadge.label}
@@ -934,10 +988,18 @@ export default function AdminPayments() {
                     </span>
                     <span
                       className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                        getStatusBadge(selectedPayment.status).className
+                        getStatusBadge(
+                          selectedPayment.status,
+                          selectedPayment.pix_status || selectedPayment.gateway_response?.pix_status
+                        ).className
                       }`}
                     >
-                      {getStatusBadge(selectedPayment.status).label}
+                      {
+                        getStatusBadge(
+                          selectedPayment.status,
+                          selectedPayment.pix_status || selectedPayment.gateway_response?.pix_status
+                        ).label
+                      }
                     </span>
                   </div>
                   <h4 className="text-xl font-bold text-slate-900 font-display mt-1">
@@ -1015,6 +1077,17 @@ export default function AdminPayments() {
                       <Search size={13} />
                       {detailLookupLoading ? 'Consultando...' : 'Consultar na Rede'}
                     </button>
+                    {selectedPayment.payment_method === 'pix' && (
+                      <button
+                        type="button"
+                        disabled={syncingPixId === selectedPayment.id}
+                        onClick={() => handleSyncPix(selectedPayment)}
+                        className="px-3.5 py-2 bg-brand-primary text-white rounded-xl text-xs font-bold font-display hover:bg-brand-primary/90 disabled:opacity-50 inline-flex items-center gap-1.5"
+                      >
+                        <RefreshCw size={13} className={syncingPixId === selectedPayment.id ? 'animate-spin' : ''} />
+                        {syncingPixId === selectedPayment.id ? 'Sincronizando...' : 'Sincronizar PIX'}
+                      </button>
+                    )}
                     {selectedPayment.gateway_transaction_id && (
                       <button
                         type="button"
@@ -1031,7 +1104,7 @@ export default function AdminPayments() {
                       onClick={() => runDetailLookup('reference')}
                       className="px-3 py-2 bg-slate-100 text-slate-700 hover:bg-slate-200 rounded-xl text-xs font-bold font-display disabled:opacity-50"
                     >
-                      Só ORD-{selectedPayment.order_id}
+                      Só {selectedPayment.reference || `ORD-${selectedPayment.order_id}`}
                     </button>
                   </div>
                 </div>
@@ -1051,11 +1124,31 @@ export default function AdminPayments() {
                       <div>Pagamento: <strong>{selectedPayment.status}</strong></div>
                       <div>Pedido: <strong>{selectedPayment.order_status || '—'}</strong></div>
                       <div>Valor: <strong>{formatCurrencyBRL(selectedPayment.amount)}</strong></div>
-                      <div>TID: {selectedPayment.gateway_transaction_id || '—'}</div>
+                      <div className="break-all">TID: {selectedPayment.gateway_transaction_id || '—'}</div>
                       <div>Return Code: <strong>{selectedPayment.return_code || '—'}</strong></div>
-                      {selectedPayment.refund_id && <div>Refund ID: <strong>{selectedPayment.refund_id}</strong></div>}
+                      {selectedPayment.refund_id && <div className="break-all">Refund ID: <strong>{selectedPayment.refund_id}</strong></div>}
                       {selectedPayment.authorization_code && <div>Auth Code: {selectedPayment.authorization_code}</div>}
                       {selectedPayment.nsu && <div>NSU: {selectedPayment.nsu}</div>}
+                      {(selectedPayment.pix_tx_id || selectedPayment.gateway_response?.pix_tx_id) && (
+                        <div className="break-all">
+                          txId PIX: <strong>{selectedPayment.pix_tx_id || selectedPayment.gateway_response?.pix_tx_id}</strong>
+                        </div>
+                      )}
+                      {(selectedPayment.pix_e2e_id || selectedPayment.gateway_response?.pix_e2e_id) && (
+                        <div className="break-all">
+                          E2E PIX: <strong>{selectedPayment.pix_e2e_id || selectedPayment.gateway_response?.pix_e2e_id}</strong>
+                        </div>
+                      )}
+                      {(selectedPayment.pix_expires_at || selectedPayment.gateway_response?.pix_expires_at) && (
+                        <div>
+                          Expira em:{' '}
+                          <strong>
+                            {new Date(
+                              selectedPayment.pix_expires_at || selectedPayment.gateway_response?.pix_expires_at
+                            ).toLocaleString('pt-BR')}
+                          </strong>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1090,6 +1183,15 @@ export default function AdminPayments() {
                             <div className="font-sans font-bold text-slate-700">Por TID</div>
                             <div>Status Rede: <strong>{detailLookupResult.byTid.status}</strong></div>
                             <div>Return Code: <strong>{detailLookupResult.byTid.returnCode || '—'}</strong></div>
+                            {detailLookupResult.byTid.pixTxId && (
+                              <div className="break-all">txId PIX: <strong>{detailLookupResult.byTid.pixTxId}</strong></div>
+                            )}
+                            {detailLookupResult.byTid.pixE2eId && (
+                              <div className="break-all">E2E PIX: <strong>{detailLookupResult.byTid.pixE2eId}</strong></div>
+                            )}
+                            {detailLookupResult.byTid.pixExpiresAt && (
+                              <div>Expiração Rede: {new Date(detailLookupResult.byTid.pixExpiresAt).toLocaleString('pt-BR')}</div>
+                            )}
                             {detailLookupResult.byTid.returnMessage && (
                               <div className="font-sans text-slate-500">{detailLookupResult.byTid.returnMessage}</div>
                             )}
@@ -1116,6 +1218,11 @@ export default function AdminPayments() {
                                   Return Code: <strong>{detailLookupResult.byReference.transaction.returnCode || '—'}</strong>
                                 </div>
                                 <div>TID: {detailLookupResult.byReference.transaction.transactionId}</div>
+                                {detailLookupResult.byReference.transaction.pixTxId && (
+                                  <div className="break-all">
+                                    txId PIX: <strong>{detailLookupResult.byReference.transaction.pixTxId}</strong>
+                                  </div>
+                                )}
                                 {detailLookupResult.byReference.transaction.refundId && (
                                   <div>Refund ID: <strong>{detailLookupResult.byReference.transaction.refundId}</strong></div>
                                 )}
@@ -1134,6 +1241,58 @@ export default function AdminPayments() {
                   </div>
                 </div>
               </div>
+
+              {/* PIX Webhook & Reconciliation Timeline */}
+              {selectedPayment.payment_method === 'pix' && (
+                <div className="rounded-2xl border border-slate-200 p-5 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <QrCode size={16} className="text-brand-secondary" />
+                    <h5 className="font-bold text-slate-900 font-display text-sm">
+                      Linha do Tempo PIX (Cobrança, Webhooks e Conferências)
+                    </h5>
+                  </div>
+                  {(() => {
+                    const events = Array.isArray(selectedPayment.pix_events) && selectedPayment.pix_events.length > 0
+                      ? selectedPayment.pix_events
+                      : Array.isArray(selectedPayment.gateway_response?.pix_events)
+                        ? selectedPayment.gateway_response.pix_events
+                        : [];
+
+                    if (events.length === 0) {
+                      return (
+                        <p className="text-xs text-slate-500">
+                          Nenhum evento de webhook (<code className="font-mono">PV.UPDATE_TRANSACTION_PIX</code>) ou consulta registrado ainda para este pagamento.
+                        </p>
+                      );
+                    }
+
+                    return (
+                      <div className="divide-y divide-slate-100 rounded-xl border border-slate-100 overflow-hidden">
+                        {events.map((ev: any, idx: number) => (
+                          <div key={`${ev.timestamp}-${idx}`} className="px-4 py-2.5 bg-white text-xs space-y-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-bold text-slate-800 font-mono text-[11px]">
+                                {ev.event || ev.type} · <span className="text-brand-secondary">{ev.status}</span>
+                              </span>
+                              <span className="text-[11px] text-slate-400 tabular-nums">
+                                {ev.timestamp ? new Date(ev.timestamp).toLocaleString('pt-BR') : '—'}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] font-mono text-slate-500">
+                              {ev.returnCode ? <span>Código: {ev.returnCode}</span> : null}
+                              {ev.txId ? <span>txId: {ev.txId}</span> : null}
+                              {ev.e2eId ? <span>E2E: {ev.e2eId}</span> : null}
+                            </div>
+                            {ev.returnMessage && (
+                              <div className="text-[11px] text-slate-600">{ev.returnMessage}</div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
 
               {/* Linked Access Grants */}
               <div className="rounded-2xl border border-slate-200 p-5 space-y-3">

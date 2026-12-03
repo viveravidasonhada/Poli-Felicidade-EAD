@@ -18,12 +18,20 @@ import { Router, Request, Response, NextFunction } from 'express';
 import {
   redeService as defaultRedeService,
   isLiveProductionFinancialApproval,
+  buildOrderReference,
   type RedePaymentService,
 } from '../services/payment/rede.js';
 import {
   handlePostApprovalConfirmationFailure,
   recordGatewayTimeoutPending,
 } from '../services/payment/reconciliation.js';
+import {
+  reconcilePixOrderPayment,
+  verifyRedeWebhookAuthorization,
+  parseRedePixWebhookPayload,
+  buildPixAttemptReference,
+  type PixTimelineEvent,
+} from '../services/payment/pixReconciliation.js';
 import {
   defaultIdempotencyService,
   IdempotencyStoreUnavailableError,
@@ -575,10 +583,13 @@ export function createCommercialRouter(
 
     if (normalizedMethod === 'pix' && !redeService.isPixEnabled()) {
       return res.status(400).json({
-        error: 'Pagamento via PIX indisponível no momento enquanto a integração oficial está em implantação. Utilize Cartão de Crédito.',
+        error:
+          redeService.getPaymentCapabilities().pix_unavailable_reason ||
+          'Pagamento via PIX indisponível neste ambiente. Utilize Cartão de Crédito.',
         code: 'PIX_UNAVAILABLE_IN_PRODUCTION',
       });
     }
+    const forceNewPixQr = req.body?.forceNewQr === true;
 
     const gatewaySummary = redeService.getConfigSummary();
     let lock: DistributedLockHandle | null = null;
@@ -785,11 +796,142 @@ export function createCommercialRouter(
         };
 
         let paymentResult: any;
+        let pixAttemptReference: string | undefined;
 
         if (normalizedMethod === 'pix') {
+          // Verifica se já existe cobrança PIX ativa/expirada para este pedido antes de gerar nova cobrança
+          let orderPaymentsList: any[] = [];
+          if (sb) {
+            const { data: existingPixRows } = await sb
+              .from('payments')
+              .select('*')
+              .eq('order_id', order.id)
+              .eq('payment_method', 'pix')
+              .order('id', { ascending: false });
+            orderPaymentsList = Array.isArray(existingPixRows) ? existingPixRows : [];
+          } else {
+            const memList: any[] = Array.isArray(order.payments)
+              ? order.payments
+              : order.payment
+                ? [order.payment]
+                : [];
+            orderPaymentsList = memList
+              .filter(p => p.payment_method === 'pix')
+              .sort((a, b) => Number(b.id) - Number(a.id));
+          }
+
+          const existingPendingPix = orderPaymentsList.find(p => p.status === 'pending');
+          if (existingPendingPix) {
+            const gw =
+              existingPendingPix.gateway_response && typeof existingPendingPix.gateway_response === 'object'
+                ? existingPendingPix.gateway_response
+                : {};
+            const existingExpiresAt: string | undefined = gw.pix_expires_at || gw.pixExpiresAt || undefined;
+            const existingQrText: string | undefined = gw.pix_qr_code_text || gw.pixQrCodeText || undefined;
+            const existingQrImg: string | undefined = gw.pix_qr_code || gw.pixQrCode || undefined;
+            const existingRef = String(gw.reference || buildOrderReference(order.id));
+            const existingTxId: string | undefined = gw.pix_tx_id || gw.pixTxId || undefined;
+            const notExpiredYet = Boolean(
+              existingQrText &&
+              (!existingExpiresAt || Date.parse(existingExpiresAt) > Date.now() + 5000)
+            );
+
+            if (notExpiredYet && !forceNewPixQr) {
+              return {
+                status: 200,
+                body: {
+                  success: true,
+                  order_id: order.id,
+                  status: 'pending',
+                  pix_status: 'pending',
+                  transaction_id: existingPendingPix.gateway_transaction_id,
+                  tx_id: existingTxId || null,
+                  reference: existingRef,
+                  payment_method: 'pix',
+                  gateway_environment: gw.environment || gatewaySummary.environment,
+                  is_sandbox: gw.is_sandbox ?? gatewaySummary.isSandbox,
+                  financial_mode: gw.financial_mode || gatewaySummary.financialMode,
+                  live_production_settlement: false,
+                  amount: Number(order.total_amount),
+                  pix_qr_code: existingQrImg || null,
+                  pix_qr_code_text: existingQrText,
+                  pix_expires_at: existingExpiresAt || null,
+                  reused: true,
+                  granted_experiences: [],
+                  message: 'Cobrança PIX ativa recuperada. Conclua o pagamento no aplicativo bancário.',
+                },
+              };
+            }
+
+            // Antes de expirar localmente ou gerar novo QR, consulta na Rede se a cobrança anterior não foi liquidada
+            if (existingPendingPix.gateway_transaction_id) {
+              const liveCheck = await redeService.getTransaction(existingPendingPix.gateway_transaction_id);
+              if (liveCheck.status === 'Approved') {
+                if (activeLock) {
+                  await activeLock.release();
+                  lock = null;
+                }
+                const reconciled = await reconcilePixOrderPayment({
+                  sb,
+                  redeService,
+                  idempotencyService,
+                  orderId: order.id,
+                  paymentId: existingPendingPix.id,
+                  tid: existingPendingPix.gateway_transaction_id,
+                  reference: existingRef,
+                  source: 'checkout_poll',
+                  getFallbackExperiences,
+                });
+                return {
+                  status: reconciled.httpStatus,
+                  body: {
+                    success: reconciled.ok,
+                    order_id: order.id,
+                    status: reconciled.orderStatus || 'paid',
+                    pix_status: reconciled.pixStatus,
+                    transaction_id: reconciled.tid,
+                    tx_id: reconciled.txId || null,
+                    e2e_id: reconciled.e2eId || null,
+                    reference: reconciled.reference,
+                    payment_method: 'pix',
+                    gateway_environment: reconciled.gatewayEnvironment,
+                    is_sandbox: reconciled.isSandbox,
+                    financial_mode: reconciled.financialMode,
+                    live_production_settlement: reconciled.liveProductionSettlement,
+                    granted_experiences: reconciled.grantedExperiences || [],
+                    message: reconciled.message,
+                  },
+                };
+              }
+
+              const expiredReason =
+                liveCheck.status === 'Cancelled'
+                  ? 'cancelled'
+                  : 'expired';
+              const closedGw = {
+                ...gw,
+                pix_status: expiredReason,
+                status: liveCheck.status === 'Cancelled' ? 'Cancelled' : 'Expired',
+                returnMessage: liveCheck.returnMessage || 'QR Code PIX substituído por nova tentativa após expiração.',
+              };
+
+              if (sb) {
+                await sb
+                  .from('payments')
+                  .update({ status: 'failed', gateway_response: closedGw })
+                  .eq('id', existingPendingPix.id);
+              } else {
+                existingPendingPix.status = 'failed';
+                existingPendingPix.gateway_response = closedGw;
+              }
+            }
+          }
+
+          pixAttemptReference = buildPixAttemptReference(order.id, orderPaymentsList.length);
           paymentResult = await redeService.processPixPayment({
             orderId: order.id,
             amount: Number(order.total_amount),
+            reference: pixAttemptReference,
             customer,
           });
         } else {
@@ -872,7 +1014,21 @@ export function createCommercialRouter(
             errCode === 'REDE_TIMEOUT' ||
             (errCode === 'REDE_COMMUNICATION_ERROR' && paymentResult.requestSent !== false);
 
-          if (paymentResult.status === 'Denied') {
+          if (normalizedMethod === 'pix') {
+            await logAuditEvent(sb, {
+              actor: { id: order.user_id, name: customer.name, email: customer.email },
+              action: 'PIX_CHARGE_FAILED',
+              entityType: 'order',
+              entityId: order.id,
+              details: {
+                reference: paymentResult.reference || pixAttemptReference || buildOrderReference(order.id),
+                error_code: errCode,
+                return_code: paymentResult.returnCode || null,
+                return_message: paymentResult.returnMessage || null,
+                environment: paymentResult.environment,
+              },
+            });
+          } else if (paymentResult.status === 'Denied') {
             await safeUpdateAttempt('denied', {
               transactionId: paymentResult.transactionId || null,
               gatewayStatus: 'Denied',
@@ -1077,7 +1233,43 @@ export function createCommercialRouter(
             };
           }
 
-          // PIX pendente
+          // PIX pendente oficial e.Rede v2
+          const createdNowIso = new Date().toISOString();
+          const initialPixEvents: PixTimelineEvent[] = [
+            {
+              type: 'created',
+              event: 'PIX_CHARGE_CREATED',
+              status: 'Pending',
+              returnCode: paymentResult.returnCode || '00',
+              returnMessage: paymentResult.returnMessage || 'Cobrança PIX gerada na Rede.',
+              tid: paymentResult.transactionId || null,
+              txId: paymentResult.pixTxId || null,
+              reference: paymentResult.reference || pixAttemptReference || buildOrderReference(order.id),
+              timestamp: createdNowIso,
+            },
+          ];
+          const pixGatewayResponse = {
+            provider: 'rede',
+            kind: 'pix',
+            environment: paymentResult.environment,
+            isSandbox: isSandboxTransaction,
+            is_sandbox: isSandboxTransaction,
+            financialMode,
+            financial_mode: financialMode,
+            live_production_settlement: false,
+            transactionId: paymentResult.transactionId || null,
+            reference: paymentResult.reference || pixAttemptReference || buildOrderReference(order.id),
+            status: 'Pending',
+            returnCode: paymentResult.returnCode || '00',
+            returnMessage: paymentResult.returnMessage || 'Cobrança PIX gerada na Rede.',
+            pix_tx_id: paymentResult.pixTxId || null,
+            pix_qr_code: paymentResult.pixQrCode || null,
+            pix_qr_code_text: paymentResult.pixQrCodeText || null,
+            pix_expires_at: paymentResult.pixExpiresAt || null,
+            pix_status: 'pending',
+            pix_events: initialPixEvents,
+          };
+
           const { error: pixErr } = await sb.from('payments').insert([{
             order_id: order.id,
             provider: 'rede',
@@ -1086,7 +1278,7 @@ export function createCommercialRouter(
             status: 'pending',
             amount: Number(order.total_amount),
             gateway_transaction_id: paymentResult.transactionId || null,
-            gateway_response: paymentResult,
+            gateway_response: pixGatewayResponse,
             paid_at: null,
           }]);
 
@@ -1100,24 +1292,67 @@ export function createCommercialRouter(
             };
           }
 
+          await logAuditEvent(sb, {
+            actor: { id: order.user_id, name: customer.name, email: customer.email },
+            action: 'PIX_CHARGE_CREATED',
+            entityType: 'order',
+            entityId: order.id,
+            details: {
+              order_id: order.id,
+              tid: paymentResult.transactionId,
+              tx_id: paymentResult.pixTxId || null,
+              reference: pixGatewayResponse.reference,
+              expires_at: paymentResult.pixExpiresAt || null,
+              environment: paymentResult.environment,
+            },
+          });
+
           return {
             status: 200,
             body: {
               success: true,
               order_id: order.id,
               status: 'pending',
+              pix_status: 'pending',
               transaction_id: paymentResult.transactionId,
+              tx_id: paymentResult.pixTxId || null,
+              reference: pixGatewayResponse.reference,
               payment_method: normalizedMethod,
-              pix_qr_code: paymentResult.pixQrCode,
+              gateway_environment: paymentResult.environment,
+              is_sandbox: isSandboxTransaction,
+              financial_mode: financialMode,
+              live_production_settlement: false,
+              amount: Number(order.total_amount),
+              pix_qr_code: paymentResult.pixQrCode || null,
               pix_qr_code_text: paymentResult.pixQrCodeText,
+              pix_expires_at: paymentResult.pixExpiresAt || null,
               granted_experiences: [],
-              message: 'Pedido criado. Aguardando pagamento via PIX.',
+              message: isSandboxTransaction
+                ? 'Cobrança PIX gerada no Sandbox e.Rede. Escaneie o QR Code ou aguarde a liquidação de homologação.'
+                : 'QR Code PIX gerado! Realize o pagamento no aplicativo do seu banco.',
             },
           };
         }
 
         // Modo offline local (exclusivamente fora de produção / Vercel)
+        const nowIsoMem = new Date().toISOString();
         const paymentId = Date.now();
+        const initialMemPixEvents: PixTimelineEvent[] =
+          normalizedMethod === 'pix'
+            ? [
+                {
+                  type: 'created',
+                  event: 'PIX_CHARGE_CREATED',
+                  status: 'Pending',
+                  returnCode: paymentResult.returnCode || '00',
+                  returnMessage: paymentResult.returnMessage || 'Cobrança PIX gerada na Rede.',
+                  tid: paymentResult.transactionId || null,
+                  txId: paymentResult.pixTxId || null,
+                  reference: paymentResult.reference || pixAttemptReference || buildOrderReference(order.id),
+                  timestamp: nowIsoMem,
+                },
+              ]
+            : [];
         const newPayment: any = {
           id: paymentId,
           order_id: order.id,
@@ -1127,16 +1362,49 @@ export function createCommercialRouter(
           status: paymentResult.status === 'Approved' ? 'completed' : 'pending',
           amount: order.total_amount,
           gateway_transaction_id: paymentResult.transactionId,
-          paid_at: paymentResult.status === 'Approved' ? new Date().toISOString() : undefined,
-          created_at: new Date().toISOString(),
+          gateway_response:
+            normalizedMethod === 'pix'
+              ? {
+                  provider: 'rede',
+                  kind: 'pix',
+                  environment: paymentResult.environment,
+                  isSandbox: isSandboxTransaction,
+                  is_sandbox: isSandboxTransaction,
+                  financialMode,
+                  financial_mode: financialMode,
+                  live_production_settlement: false,
+                  transactionId: paymentResult.transactionId || null,
+                  reference: paymentResult.reference || pixAttemptReference || buildOrderReference(order.id),
+                  status: 'Pending',
+                  returnCode: paymentResult.returnCode || '00',
+                  returnMessage: paymentResult.returnMessage || 'Cobrança PIX gerada na Rede.',
+                  pix_tx_id: paymentResult.pixTxId || null,
+                  pix_qr_code: paymentResult.pixQrCode || null,
+                  pix_qr_code_text: paymentResult.pixQrCodeText || null,
+                  pix_expires_at: paymentResult.pixExpiresAt || null,
+                  pix_status: 'pending',
+                  pix_events: initialMemPixEvents,
+                }
+              : {
+                  ...paymentResult,
+                  is_sandbox: isSandboxTransaction,
+                  financial_mode: financialMode,
+                  live_production_settlement: liveProductionSettlement,
+                },
+          paid_at: paymentResult.status === 'Approved' ? nowIsoMem : undefined,
+          created_at: nowIsoMem,
         };
 
         order.payment = newPayment;
+        if (!Array.isArray(order.payments)) {
+          order.payments = [];
+        }
+        order.payments.unshift(newPayment);
 
         let grantedExperiences: any[] = [];
         if (paymentResult.status === 'Approved') {
           order.status = 'paid';
-          order.updated_at = new Date().toISOString();
+          order.updated_at = nowIsoMem;
 
           const exps = await getFallbackExperiences();
           const grants = await grantAccessForPaidOrder(null, order);
@@ -1165,20 +1433,27 @@ export function createCommercialRouter(
             success: true,
             order_id: order.id,
             status: order.status,
+            pix_status: normalizedMethod === 'pix' ? 'pending' : undefined,
             transaction_id: paymentResult.transactionId,
+            tx_id: paymentResult.pixTxId || undefined,
+            reference: newPayment.gateway_response?.reference || buildOrderReference(order.id),
             payment_method: newPayment.payment_method,
             gateway_environment: paymentResult.environment,
             is_sandbox: isSandboxTransaction,
             financial_mode: financialMode,
             live_production_settlement: liveProductionSettlement,
-            pix_qr_code: paymentResult.pixQrCode,
+            amount: Number(order.total_amount),
+            pix_qr_code: paymentResult.pixQrCode || null,
             pix_qr_code_text: paymentResult.pixQrCodeText,
+            pix_expires_at: paymentResult.pixExpiresAt || null,
             granted_experiences: grantedExperiences,
             message: paymentResult.status === 'Approved'
               ? isSandboxTransaction
                 ? 'Pagamento aprovado em ambiente Sandbox (homologação — sem cobrança financeira real).'
                 : 'Pagamento aprovado com sucesso! Seus acessos já estão liberados.'
-              : 'Pedido criado. Aguardando pagamento via PIX.',
+              : isSandboxTransaction
+                ? 'Cobrança PIX gerada no Sandbox e.Rede. Escaneie o QR Code ou aguarde a liquidação de homologação.'
+                : 'QR Code PIX gerado! Realize o pagamento no aplicativo do seu banco.',
           },
         };
       })();
@@ -1207,84 +1482,182 @@ export function createCommercialRouter(
   });
 
   /**
-   * POST /api/checkout/orders/:id/confirm-sandbox-pix
-   * Permite confirmar pagamento PIX pendente exclusivamente em ambiente Sandbox sem credenciais de produção
+   * GET /api/checkout/orders/:id/pix-status
+   * POST /api/checkout/orders/:id/sync-pix
+   * Consulta em tempo real na API e.Rede v2 o status do PIX para o checkout da aluna
+   * (contingência caso o webhook ainda não tenha chegado), confirmando atomicamente
+   * apenas quando a Rede confirmar liquidação (`Approved`).
    */
-  router.post('/checkout/orders/:id/confirm-sandbox-pix', requireAuth, async (req: Request, res: Response) => {
+  const handleStudentPixStatusCheck = async (req: Request, res: Response) => {
     try {
-      if (!redeService.isSandboxPixConfirmationEnabled()) {
-        return res.status(403).json({
-          error: 'Confirmação manual de PIX sandbox indisponível neste ambiente.',
-          code: 'SANDBOX_PIX_DISABLED',
-        });
-      }
-
       const orderId = Number(req.params.id);
+      if (!Number.isInteger(orderId) || orderId <= 0) {
+        return res.status(400).json({ error: 'ID do pedido inválido.', code: 'INVALID_ORDER_ID' });
+      }
+
       const sb = getSupabase();
-
+      let orderOwnerId: number | null = null;
       if (sb) {
-        const { data: order } = await sb.from('orders').select('*').eq('id', orderId).maybeSingle();
-        if (!order) return res.status(404).json({ error: 'Pedido não encontrado' });
-        if (Number(order.user_id) !== Number(req.user!.id) && req.user!.role !== 'admin') {
-          return res.status(403).json({ error: 'Sem permissão para confirmar este pedido' });
-        }
-        if (order.status === 'paid') {
-          return res.json({ success: true, order_id: orderId, status: 'paid', granted_experiences: [] });
-        }
-
-        const { data: rpcResult, error: rpcErr } = await sb.rpc('confirm_order_payment', {
-          p_payload: {
-            order_id: orderId,
-            payment_method: 'pix',
-            installments: 1,
-            amount: Number(order.total_amount),
-            provider: 'rede',
-            gateway_transaction_id: `PIX-SANDBOX-${Date.now()}`,
-            gateway_response: { sandbox_confirmed: true },
-          },
-        });
-        if (rpcErr) return res.status(400).json({ error: rpcErr.message });
-
-        const grants = Array.isArray(rpcResult?.access_grants) ? rpcResult.access_grants : [];
-        return res.json({
-          success: true,
-          order_id: orderId,
-          status: 'paid',
-          granted_experiences: grants.map((g: any) => ({ id: g.experience_id })),
-          message: 'Pagamento PIX confirmado (Sandbox)! Seus acessos foram liberados.',
-        });
+        const { data: ord } = await sb.from('orders').select('id, user_id').eq('id', orderId).maybeSingle();
+        if (!ord) return res.status(404).json({ error: 'Pedido não encontrado.', code: 'ORDER_NOT_FOUND' });
+        orderOwnerId = Number(ord.user_id);
+      } else {
+        const ord = IN_MEMORY_ORDERS.find(o => Number(o.id) === orderId);
+        if (!ord) return res.status(404).json({ error: 'Pedido não encontrado.', code: 'ORDER_NOT_FOUND' });
+        orderOwnerId = Number(ord.user_id);
       }
 
-      const order = IN_MEMORY_ORDERS.find(o => o.id === orderId);
-      if (!order) return res.status(404).json({ error: 'Pedido não encontrado' });
-      if (Number(order.user_id) !== Number(req.user!.id) && req.user!.role !== 'admin') {
-        return res.status(403).json({ error: 'Sem permissão para confirmar este pedido' });
+      if (orderOwnerId !== Number(req.user!.id) && req.user!.role !== 'admin') {
+        return res.status(403).json({ error: 'Sem permissão para consultar o status PIX deste pedido.' });
       }
 
-      order.status = 'paid';
-      order.updated_at = new Date().toISOString();
-      if (order.payment) {
-        order.payment.status = 'completed';
-        order.payment.paid_at = new Date().toISOString();
-      }
-
-      const exps = await getFallbackExperiences();
-      const grants = await grantAccessForPaidOrder(null, order);
-      const grantedExperiences = grants.map(g => {
-        const exp = exps.find((e: any) => Number(e.id) === Number(g.experience_id));
-        return { id: g.experience_id, title: exp?.title || `Experiência #${g.experience_id}`, type: exp?.type || 'journey' };
+      const outcome = await reconcilePixOrderPayment({
+        sb,
+        redeService,
+        idempotencyService,
+        orderId,
+        source: 'checkout_poll',
+        getFallbackExperiences,
       });
 
-      res.json({
-        success: true,
-        order_id: order.id,
-        status: 'paid',
-        granted_experiences: grantedExperiences,
-        message: 'Pagamento PIX confirmado (Sandbox)! Seus acessos foram liberados.',
+      return res.status(outcome.httpStatus).json({
+        success: outcome.ok,
+        order_id: outcome.orderId || orderId,
+        status: outcome.orderStatus || 'pending',
+        payment_status: outcome.paymentStatus || 'pending',
+        pix_status: outcome.pixStatus,
+        already_confirmed: Boolean(outcome.alreadyConfirmed),
+        locally_expired: Boolean(outcome.locallyExpired),
+        transaction_id: outcome.tid || null,
+        tx_id: outcome.txId || null,
+        e2e_id: outcome.e2eId || null,
+        reference: outcome.reference || buildOrderReference(orderId),
+        return_code: outcome.returnCode || null,
+        return_message: outcome.returnMessage || null,
+        amount: outcome.amount,
+        pix_qr_code: outcome.pixQrCode || null,
+        pix_qr_code_text: outcome.pixQrCodeText || null,
+        pix_expires_at: outcome.pixExpiresAt || null,
+        gateway_environment: outcome.gatewayEnvironment,
+        is_sandbox: outcome.isSandbox,
+        financial_mode: outcome.financialMode,
+        live_production_settlement: outcome.liveProductionSettlement,
+        granted_experiences: outcome.grantedExperiences || [],
+        code: outcome.code,
+        message: outcome.message,
       });
     } catch (err: any) {
-      res.status(err?.statusCode || 500).json({ error: err?.message || 'Erro ao confirmar PIX' });
+      if (err instanceof IdempotencyStoreUnavailableError) {
+        return res.status(503).json({ error: err.message, code: err.code });
+      }
+      return res.status(err?.statusCode || 500).json({ error: err?.message || 'Erro ao verificar status PIX' });
     }
+  };
+
+  router.get('/checkout/orders/:id/pix-status', requireAuth, handleStudentPixStatusCheck);
+  router.post('/checkout/orders/:id/sync-pix', requireAuth, handleStudentPixStatusCheck);
+
+  /**
+   * POST /api/webhooks/rede/pix
+   * Webhook oficial da e.Rede para notificações de atualização PIX (`PV.UPDATE_TRANSACTION_PIX`).
+   * Valida autorização (quando configurada), confirma os dados diretamente na API e.Rede v2,
+   * verifica valor/pedido e libera acesso de forma idempotente apenas em liquidação confirmada.
+   */
+  router.post('/webhooks/rede/pix', async (req: Request, res: Response) => {
+    try {
+      const sb = getSupabase();
+      const authCheck = verifyRedeWebhookAuthorization(req, redeService.getWebhookAuthToken());
+      if (!authCheck.authorized) {
+        await logAuditEvent(sb, {
+          actor: { id: 0, name: 'Rede PIX Webhook', email: 'webhook@rede.local' },
+          action: 'PIX_WEBHOOK_UNAUTHORIZED',
+          entityType: 'payment_gateway',
+          entityId: 'rede_pix_webhook',
+          details: { reason: 'Authorization header inválido ou ausente' },
+          ipAddress: req.ip,
+        });
+        return res.status(401).json({
+          error: 'Assinatura/autorização de webhook inválida.',
+          code: 'WEBHOOK_UNAUTHORIZED',
+        });
+      }
+
+      const parsed = parseRedePixWebhookPayload(req.body);
+      if (!parsed.isValid) {
+        return res.status(400).json({
+          error: 'Payload de notificação PIX inválido ou sem identificadores da transação.',
+          code: 'INVALID_WEBHOOK_PAYLOAD',
+        });
+      }
+
+      const cfg = redeService.readEnvConfig();
+      if (parsed.companyNumber && cfg.merchantId && parsed.companyNumber !== cfg.merchantId) {
+        await logAuditEvent(sb, {
+          actor: { id: 0, name: 'Rede PIX Webhook', email: 'webhook@rede.local' },
+          action: 'PIX_WEBHOOK_MERCHANT_MISMATCH',
+          entityType: 'payment_gateway',
+          entityId: parsed.tid || parsed.txId || 'unknown',
+          details: {
+            received_company_number: parsed.companyNumber,
+            expected_merchant_id: cfg.merchantId,
+          },
+          ipAddress: req.ip,
+        });
+        return res.status(403).json({
+          error: 'Estabelecimento (companyNumber) incompatível com a configuração do servidor.',
+          code: 'MERCHANT_MISMATCH',
+        });
+      }
+
+      const outcome = await reconcilePixOrderPayment({
+        sb,
+        redeService,
+        idempotencyService,
+        orderId: parsed.orderId,
+        tid: parsed.tid,
+        txId: parsed.txId,
+        reference: parsed.reference,
+        source: 'webhook',
+        eventName: parsed.eventName,
+        getFallbackExperiences,
+      });
+
+      return res.status(outcome.httpStatus).json({
+        received: true,
+        ok: outcome.ok,
+        event: parsed.eventName,
+        order_id: outcome.orderId || null,
+        payment_id: outcome.paymentId || null,
+        reference: outcome.reference || null,
+        order_status: outcome.orderStatus || null,
+        payment_status: outcome.paymentStatus || null,
+        pix_status: outcome.pixStatus,
+        already_confirmed: Boolean(outcome.alreadyConfirmed),
+        transaction_id: outcome.tid || parsed.tid || null,
+        tx_id: outcome.txId || parsed.txId || null,
+        e2e_id: outcome.e2eId || null,
+        grants_revoked: outcome.grantsRevoked ?? 0,
+        code: outcome.code,
+        message: outcome.message,
+      });
+    } catch (err: any) {
+      if (err instanceof IdempotencyStoreUnavailableError) {
+        return res.status(503).json({ error: err.message, code: err.code });
+      }
+      return res.status(err?.statusCode || 500).json({ error: err?.message || 'Erro ao processar webhook PIX' });
+    }
+  });
+
+  /**
+   * POST /api/checkout/orders/:id/confirm-sandbox-pix
+   * Endpoint legado desabilitado permanentemente: confirmação PIX ocorre somente por
+   * webhook oficial ou consulta real na API e.Rede v2.
+   */
+  router.post('/checkout/orders/:id/confirm-sandbox-pix', requireAuth, async (_req: Request, res: Response) => {
+    return res.status(403).json({
+      error: 'Confirmação manual de PIX sandbox foi desativada. Utilize a liquidação oficial via webhook/consulta e.Rede.',
+      code: 'SANDBOX_PIX_DISABLED',
+    });
   });
 
   /**
