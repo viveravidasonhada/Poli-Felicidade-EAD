@@ -1,8 +1,11 @@
 /// <reference types="vite/client" />
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
-const rawUrl = import.meta.env.VITE_SUPABASE_URL;
-const rawKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+const cleanViteEnv = (value?: string) =>
+  typeof value === 'string' ? value.trim().replace(/^["']+|["']+$/g, '').trim() : '';
+
+const rawUrl = cleanViteEnv(import.meta.env.VITE_SUPABASE_URL).replace(/\/+$/, '');
+const rawKey = cleanViteEnv(import.meta.env.VITE_SUPABASE_ANON_KEY);
 
 export const isSupabaseConfigured = Boolean(
   rawUrl &&

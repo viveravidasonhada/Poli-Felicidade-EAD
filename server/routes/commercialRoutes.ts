@@ -175,6 +175,12 @@ export function createCommercialRouter(
   router.get('/products', optionalAuth, homologationGuard, async (req: Request, res: Response) => {
     try {
       const sb = getSupabase();
+      if (!sb && process.env.VERCEL === '1') {
+        return res.status(503).json({
+          error: 'Banco de dados Supabase não configurado ou indisponível neste ambiente.',
+          code: 'SUPABASE_NOT_CONFIGURED',
+        });
+      }
       const exps = await getFallbackExperiences();
       const activeProducts = await fetchCatalogProducts(sb, exps, { includeInactive: false });
       res.json(activeProducts);
@@ -189,6 +195,12 @@ export function createCommercialRouter(
   router.get('/products/:slugOrId', optionalAuth, homologationGuard, async (req: Request, res: Response) => {
     try {
       const sb = getSupabase();
+      if (!sb && process.env.VERCEL === '1') {
+        return res.status(503).json({
+          error: 'Banco de dados Supabase não configurado ou indisponível neste ambiente.',
+          code: 'SUPABASE_NOT_CONFIGURED',
+        });
+      }
       const { slugOrId } = req.params;
       const offerId = req.query.offerId ? Number(req.query.offerId) : null;
       const exps = await getFallbackExperiences();
@@ -218,6 +230,12 @@ export function createCommercialRouter(
   router.get('/offers/:idOrSlug', optionalAuth, homologationGuard, async (req: Request, res: Response) => {
     try {
       const sb = getSupabase();
+      if (!sb && process.env.VERCEL === '1') {
+        return res.status(503).json({
+          error: 'Banco de dados Supabase não configurado ou indisponível neste ambiente.',
+          code: 'SUPABASE_NOT_CONFIGURED',
+        });
+      }
       const exps = await getFallbackExperiences();
       const resolved = await fetchOfferById(sb, req.params.idOrSlug, exps);
       if (!resolved || !resolved.offer) {
@@ -256,6 +274,12 @@ export function createCommercialRouter(
         return res.status(400).json({ error: 'ID de experiência inválido' });
       }
       const sb = getSupabase();
+      if (!sb && process.env.VERCEL === '1') {
+        return res.status(503).json({
+          error: 'Banco de dados Supabase não configurado ou indisponível neste ambiente.',
+          code: 'SUPABASE_NOT_CONFIGURED',
+        });
+      }
       const exps = await getFallbackExperiences();
       const offers = await fetchOffersForExperience(sb, expId, exps);
       res.json(offers);

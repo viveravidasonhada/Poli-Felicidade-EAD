@@ -20,10 +20,33 @@ let healthStatus: SupabaseHealthStatus = {
 let pendingCheck: Promise<SupabaseHealthStatus> | null = null;
 let loggedUnreachableWarning = false;
 
+function cleanEnvValue(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^["']+|["']+$/g, '').trim();
+  return cleaned || undefined;
+}
+
 function readServerSupabaseEnv(): { url: string | undefined; key: string | undefined } {
-  const url = process.env.SUPABASE_URL?.trim();
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  const rawUrl = cleanEnvValue(process.env.SUPABASE_URL);
+  const url = rawUrl ? rawUrl.replace(/\/+$/, '') : undefined;
+  const key = cleanEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
   return { url, key };
+}
+
+export function extractSupabaseProjectRef(rawUrl?: string): string | null {
+  const cleaned = cleanEnvValue(rawUrl);
+  if (!cleaned) return null;
+  try {
+    const host = new URL(cleaned).hostname;
+    return host.split('.')[0] || host || null;
+  } catch {
+    return null;
+  }
+}
+
+export function getSupabaseProjectRef(): string | null {
+  const { url } = readServerSupabaseEnv();
+  return extractSupabaseProjectRef(url);
 }
 
 export function isSupabaseNetworkError(err: any): boolean {
@@ -214,7 +237,7 @@ export function getSupabase(): SupabaseClient | null {
     void checkSupabaseConnectivity(false);
   }
 
-  if (!healthStatus.reachable) {
+  if (!healthStatus.reachable && process.env.VERCEL !== '1') {
     return null;
   }
 

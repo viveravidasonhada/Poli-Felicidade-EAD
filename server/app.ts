@@ -17,7 +17,13 @@ import { IN_MEMORY_USERS, toSafeUser } from './services/authService.js';
 import { SEED_CONTENTS } from './services/contents.js';
 import { SEED_EXPERIENCES } from './services/seedExperiences.js';
 import { pedagogicalStore } from './services/pedagogicalStore.js';
-import { getSupabase as defaultGetSupabase, initSupabaseClient } from './services/supabaseClient.js';
+import {
+  getSupabase as defaultGetSupabase,
+  initSupabaseClient,
+  isSupabaseConfigured,
+  getSupabaseProjectRef,
+  extractSupabaseProjectRef,
+} from './services/supabaseClient.js';
 import { resolveSupabaseAuthUser, type UserRole } from './services/userSync.js';
 import { redeService } from './services/payment/rede.js';
 
@@ -278,9 +284,17 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
 
   app.get('/api/platform/access-mode', (_req: Request, res: Response) => {
     const gatewaySummary = redeService.getConfigSummary();
+    const sb = getSupabase();
+    const backendRef = getSupabaseProjectRef();
+    const frontendRef = extractSupabaseProjectRef(process.env.VITE_SUPABASE_URL);
     res.json({
       restricted: isHomologationRestricted(),
       vercel_env: process.env.VERCEL_ENV || null,
+      supabase_configured: isSupabaseConfigured(),
+      supabase_project_ref: backendRef,
+      vite_supabase_project_ref: frontendRef,
+      supabase_projects_match: backendRef && frontendRef ? backendRef === frontendRef : null,
+      catalog_source: sb ? pedagogicalStore.getSchemaSource() : 'seed_fallback',
       rede_environment: gatewaySummary.environment,
       is_sandbox: gatewaySummary.isSandbox,
     });
@@ -605,6 +619,12 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
   app.get('/api/experiences', optionalAuth, requireHomologationAccess, async (req, res) => {
     try {
       const sb = getSupabase();
+      if (!sb && process.env.VERCEL === '1') {
+        return res.status(503).json({
+          error: 'Banco de dados Supabase não configurado ou indisponível neste ambiente.',
+          code: 'SUPABASE_NOT_CONFIGURED',
+        });
+      }
       const { type, access_level, search } = req.query;
       const isPrivileged = req.user && (req.user.role === 'admin' || req.user.role === 'teacher');
 
@@ -688,6 +708,12 @@ export function createApp(options?: { getSupabaseFn?: () => any; skipAutoInit?: 
   app.get('/api/experiences/:id', optionalAuth, requireHomologationAccess, async (req, res) => {
     try {
       const sb = getSupabase();
+      if (!sb && process.env.VERCEL === '1') {
+        return res.status(503).json({
+          error: 'Banco de dados Supabase não configurado ou indisponível neste ambiente.',
+          code: 'SUPABASE_NOT_CONFIGURED',
+        });
+      }
       const expId = parseInt(req.params.id, 10);
       if (isNaN(expId)) return res.status(400).json({ error: 'ID inválido' });
 

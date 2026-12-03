@@ -249,6 +249,13 @@ class PedagogicalStore {
     this.hasExperiencesTable = null;
   }
 
+  public getSchemaSource(): 'experiences' | 'courses' | 'seed_fallback' | 'unknown' {
+    if (!this.getSupabaseFn?.()) return 'seed_fallback';
+    if (this.hasExperiencesTable === true) return 'experiences';
+    if (this.hasExperiencesTable === false) return 'courses';
+    return 'unknown';
+  }
+
   public async initialize(getSupabaseFn: () => any, seedExperiences?: any[], seedContents?: any[]) {
     this.getSupabaseFn = getSupabaseFn;
     if (Array.isArray(seedExperiences)) this.seedExperiences = seedExperiences;

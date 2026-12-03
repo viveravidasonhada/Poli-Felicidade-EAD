@@ -4384,7 +4384,84 @@ describe('Preview Homologation & Catálogo de Experiências', () => {
       resetServerInitializationForTests();
     }
   });
+
+  it('45. Diagnóstico /api/platform/access-mode higieniza URLs com aspas, compara projetos Supabase sem expor segredos e bloqueia fallback seed silencioso na Vercel', async () => {
+    const prevVercel = process.env.VERCEL;
+    const prevVercelEnv = process.env.VERCEL_ENV;
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const prevViteSupaUrl = process.env.VITE_SUPABASE_URL;
+
+    pedagogicalStore.resetSchemaCacheForTests();
+    resetServerInitializationForTests();
+
+    try {
+      process.env.VERCEL = '1';
+      process.env.VERCEL_ENV = 'production';
+      process.env.SUPABASE_URL = '"https://projbackend123.supabase.co/"';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = '"sb_secret_test_only"';
+      process.env.VITE_SUPABASE_URL = '"https://projbackend123.supabase.co"';
+
+      const mockSb = createCatalogMockSupabase();
+      await pedagogicalStore.initialize(() => mockSb, [], []);
+
+      const appConnected = createApp({ getSupabaseFn: () => mockSb, skipAutoInit: true });
+      const srvConnected = http.createServer(appConnected);
+      await new Promise<void>((r) => srvConnected.listen(0, '127.0.0.1', r));
+      const portConnected = (srvConnected.address() as any).port;
+      const baseConnected = `http://127.0.0.1:${portConnected}`;
+
+      try {
+        const modeRes = await fetch(`${baseConnected}/api/platform/access-mode`);
+        const modeBody = await modeRes.json();
+        assert.equal(modeRes.status, 200);
+        assert.equal(modeBody.supabase_configured, true);
+        assert.equal(modeBody.supabase_project_ref, 'projbackend123');
+        assert.equal(modeBody.vite_supabase_project_ref, 'projbackend123');
+        assert.equal(modeBody.supabase_projects_match, true);
+        assert.equal(modeBody.catalog_source, 'experiences');
+        assert.ok(!JSON.stringify(modeBody).includes('sb_secret_test_only'));
+      } finally {
+        await new Promise<void>((r) => srvConnected.close(() => r()));
+      }
+
+      // Se Supabase estiver ausente na Vercel (VERCEL=1), não serve SEED_EXPERIENCES/SEED_PRODUCTS silenciosamente
+      const appDisconnected = createApp({ getSupabaseFn: () => null, skipAutoInit: true });
+      const srvDisconnected = http.createServer(appDisconnected);
+      await new Promise<void>((r) => srvDisconnected.listen(0, '127.0.0.1', r));
+      const portDisconnected = (srvDisconnected.address() as any).port;
+      const baseDisconnected = `http://127.0.0.1:${portDisconnected}`;
+
+      try {
+        const expRes = await fetch(`${baseDisconnected}/api/experiences`);
+        const expBody = await expRes.json();
+        assert.equal(expRes.status, 503);
+        assert.equal(expBody.code, 'SUPABASE_NOT_CONFIGURED');
+
+        const prodRes = await fetch(`${baseDisconnected}/api/products`);
+        const prodBody = await prodRes.json();
+        assert.equal(prodRes.status, 503);
+        assert.equal(prodBody.code, 'SUPABASE_NOT_CONFIGURED');
+      } finally {
+        await new Promise<void>((r) => srvDisconnected.close(() => r()));
+      }
+    } finally {
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+      if (prevVercelEnv === undefined) delete process.env.VERCEL_ENV;
+      else process.env.VERCEL_ENV = prevVercelEnv;
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      else process.env.SUPABASE_SERVICE_ROLE_KEY = prevSupaKey;
+      if (prevViteSupaUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+      else process.env.VITE_SUPABASE_URL = prevViteSupaUrl;
+      pedagogicalStore.resetSchemaCacheForTests();
+      resetServerInitializationForTests();
+    }
+  });
 });
+
 
 
 
