@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { User } from '../App';
 import {
   LayoutDashboard,
@@ -9,7 +10,7 @@ import {
   Settings,
   ShoppingBag,
   ShoppingCart,
-  DollarSign,
+  CreditCard,
   ShieldCheck,
   MessageSquare,
   Zap,
@@ -35,26 +36,79 @@ export type TopAdminTab =
   | 'overview'
   | 'experiences'
   | 'offers_hub'
+  | 'payments'
   | 'students_access'
   | 'contents_hub'
   | 'settings_hub';
 
-type OffersSubTab = 'offers' | 'products' | 'orders' | 'payments' | 'coupons';
+type OffersSubTab = 'offers' | 'products' | 'orders' | 'coupons';
 type StudentsSubTab = 'users' | 'access-grants';
 type ContentsSubTab = 'contents' | 'qa';
 type SettingsSubTab = 'settings-rede' | 'reports' | 'audit';
 
 export default function Management({ user }: { user: User }) {
-  const [activeTopTab, setActiveTopTab] = useState<TopAdminTab>('overview');
-  const [offersSubTab, setOffersSubTab] = useState<OffersSubTab>('offers');
-  const [studentsSubTab, setStudentsSubTab] = useState<StudentsSubTab>('users');
-  const [contentsSubTab, setContentsSubTab] = useState<ContentsSubTab>('contents');
-  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('settings-rede');
+  const isAdmin = user.role === 'admin';
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const resolveInitialTopTab = (): TopAdminTab => {
+    const raw = (searchParams.get('tab') || '').trim().toLowerCase();
+    if (raw === 'payments' && isAdmin) return 'payments';
+    if (raw === 'experiences') return 'experiences';
+    if (raw === 'offers' || raw === 'offers_hub' || raw === 'products' || raw === 'orders' || raw === 'coupons') {
+      return 'offers_hub';
+    }
+    if (raw === 'students_access' || raw === 'users' || raw === 'access-grants') return 'students_access';
+    if (raw === 'contents_hub' || raw === 'contents' || raw === 'qa') return 'contents_hub';
+    if (raw === 'settings_hub' || raw === 'settings-rede' || raw === 'reports' || raw === 'audit') {
+      return 'settings_hub';
+    }
+    return 'overview';
+  };
+
+  const [activeTopTab, setActiveTopTab] = useState<TopAdminTab>(resolveInitialTopTab);
+  const [offersSubTab, setOffersSubTab] = useState<OffersSubTab>(() => {
+    const raw = (searchParams.get('tab') || '').trim().toLowerCase();
+    if (raw === 'products' || raw === 'orders' || raw === 'coupons') return raw;
+    return 'offers';
+  });
+  const [studentsSubTab, setStudentsSubTab] = useState<StudentsSubTab>(() => {
+    const raw = (searchParams.get('tab') || '').trim().toLowerCase();
+    return raw === 'access-grants' ? 'access-grants' : 'users';
+  });
+  const [contentsSubTab, setContentsSubTab] = useState<ContentsSubTab>(() => {
+    const raw = (searchParams.get('tab') || '').trim().toLowerCase();
+    return raw === 'qa' ? 'qa' : 'contents';
+  });
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>(() => {
+    const raw = (searchParams.get('tab') || '').trim().toLowerCase();
+    if (raw === 'reports' || raw === 'audit') return raw;
+    return 'settings-rede';
+  });
+
+  useEffect(() => {
+    const raw = (searchParams.get('tab') || '').trim().toLowerCase();
+    if (raw === 'payments' && !isAdmin && activeTopTab === 'payments') {
+      setActiveTopTab('overview');
+    }
+  }, [isAdmin, searchParams, activeTopTab]);
+
+  const selectTopTab = (tab: TopAdminTab) => {
+    if (tab === 'payments' && !isAdmin) return;
+    setActiveTopTab(tab);
+    const next = new URLSearchParams(searchParams);
+    if (tab === 'overview') {
+      next.delete('tab');
+    } else {
+      next.set('tab', tab);
+    }
+    setSearchParams(next, { replace: true });
+  };
 
   const topTabs: Array<{ id: TopAdminTab; label: string; icon: React.ComponentType<{ size?: number; className?: string }> }> = [
     { id: 'overview', label: 'Visão geral', icon: LayoutDashboard },
     { id: 'experiences', label: 'Experiências', icon: Sparkles },
     { id: 'offers_hub', label: 'Ofertas', icon: Tag },
+    ...(isAdmin ? [{ id: 'payments' as TopAdminTab, label: 'Pagamentos', icon: CreditCard }] : []),
     { id: 'students_access', label: 'Alunas e acessos', icon: Users },
     { id: 'contents_hub', label: 'Conteúdos', icon: Layers },
     { id: 'settings_hub', label: 'Configurações', icon: Settings },
@@ -63,61 +117,62 @@ export default function Management({ user }: { user: User }) {
   const handleNavigateTab = (target: string) => {
     switch (target) {
       case 'overview':
-        setActiveTopTab('overview');
+        selectTopTab('overview');
         break;
       case 'experiences':
-        setActiveTopTab('experiences');
+        selectTopTab('experiences');
         break;
       case 'offers':
-        setActiveTopTab('offers_hub');
+        selectTopTab('offers_hub');
         setOffersSubTab('offers');
         break;
       case 'products':
-        setActiveTopTab('offers_hub');
+        selectTopTab('offers_hub');
         setOffersSubTab('products');
         break;
       case 'orders':
-        setActiveTopTab('offers_hub');
+        selectTopTab('offers_hub');
         setOffersSubTab('orders');
         break;
       case 'payments':
-        setActiveTopTab('offers_hub');
-        setOffersSubTab('payments');
+        if (isAdmin) {
+          selectTopTab('payments');
+        }
         break;
       case 'coupons':
-        setActiveTopTab('offers_hub');
+        selectTopTab('offers_hub');
         setOffersSubTab('coupons');
         break;
       case 'users':
-        setActiveTopTab('students_access');
+        selectTopTab('students_access');
         setStudentsSubTab('users');
         break;
       case 'access-grants':
-        setActiveTopTab('students_access');
+        selectTopTab('students_access');
         setStudentsSubTab('access-grants');
         break;
       case 'contents':
-        setActiveTopTab('contents_hub');
+        selectTopTab('contents_hub');
         setContentsSubTab('contents');
         break;
       case 'qa':
-        setActiveTopTab('contents_hub');
+        selectTopTab('contents_hub');
         setContentsSubTab('qa');
         break;
       case 'settings-rede':
-        setActiveTopTab('settings_hub');
+        selectTopTab('settings_hub');
         setSettingsSubTab('settings-rede');
         break;
       case 'reports':
-        setActiveTopTab('settings_hub');
+        selectTopTab('settings_hub');
         setSettingsSubTab('reports');
         break;
       case 'audit':
-        setActiveTopTab('settings_hub');
+        selectTopTab('settings_hub');
         setSettingsSubTab('audit');
         break;
       default:
-        setActiveTopTab('overview');
+        selectTopTab('overview');
     }
   };
 
@@ -147,7 +202,7 @@ export default function Management({ user }: { user: User }) {
         </div>
       </header>
 
-      {/* Primary 6-Tab Navigation */}
+      {/* Primary Admin Navigation */}
       <div className="space-y-4">
         <nav aria-label="Navegação administrativa" className="flex flex-wrap items-center gap-2 bg-white p-2 rounded-[28px] border border-slate-200/90 shadow-xs">
           {topTabs.map(tab => {
@@ -157,7 +212,7 @@ export default function Management({ user }: { user: User }) {
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveTopTab(tab.id)}
+                onClick={() => selectTopTab(tab.id)}
                 className={`flex items-center gap-2 px-5 py-3 rounded-2xl font-bold text-xs transition-all font-display ${
                   isActive
                     ? 'bg-brand-secondary text-white shadow-md shadow-brand-secondary/15'
@@ -178,7 +233,6 @@ export default function Management({ user }: { user: User }) {
               { id: 'offers', label: 'Ofertas', icon: Tag },
               { id: 'products', label: 'Produtos', icon: ShoppingBag },
               { id: 'orders', label: 'Pedidos', icon: ShoppingCart },
-              { id: 'payments', label: 'Pagamentos', icon: DollarSign },
               { id: 'coupons', label: 'Cupons', icon: Tag },
             ].map(sub => {
               const Icon = sub.icon;
@@ -294,10 +348,10 @@ export default function Management({ user }: { user: User }) {
             {offersSubTab === 'offers' && <AdminOffers />}
             {offersSubTab === 'products' && <AdminProducts />}
             {offersSubTab === 'orders' && <AdminOrders />}
-            {offersSubTab === 'payments' && <AdminPayments />}
             {offersSubTab === 'coupons' && <AdminCoupons />}
           </>
         )}
+        {activeTopTab === 'payments' && isAdmin && <AdminPayments />}
         {activeTopTab === 'students_access' && (
           <>
             {studentsSubTab === 'users' && <AdminUsers />}

@@ -1987,39 +1987,202 @@ export function createAdminRouter(
     }
   });
 
-  router.get('/payments', requireTeacherOrAdmin, async (req: Request, res: Response) => {
+  router.get('/payments', requireAdmin, async (_req: Request, res: Response) => {
     try {
       const sb = getSupabase();
+      const defaultGatewayEnv: 'sandbox' | 'production' = redeService.getConfigSummary().environment;
+      const allExps = await pedagogicalStore.getAllExperiences({ includeUnpublished: true });
+      const expTitleMap = new Map<number, string>((allExps || []).map((e: any) => [Number(e.id), String(e.title || '')]));
+
+      const resolveEnvFromGateway = (gw: any): { env: 'sandbox' | 'production'; inferred: boolean } => {
+        if (gw && typeof gw === 'object') {
+          if (
+            gw.environment === 'production' ||
+            gw.is_sandbox === false ||
+            gw.isSandbox === false ||
+            gw.live_production_settlement === true ||
+            gw.financialMode === 'live_production' ||
+            gw.financial_mode === 'live_production'
+          ) {
+            return { env: 'production', inferred: false };
+          }
+          if (
+            gw.environment === 'sandbox' ||
+            gw.is_sandbox === true ||
+            gw.isSandbox === true ||
+            gw.sandbox_confirmed === true ||
+            gw.financialMode === 'sandbox_test' ||
+            gw.financial_mode === 'sandbox_test'
+          ) {
+            return { env: 'sandbox', inferred: false };
+          }
+        }
+        return { env: defaultGatewayEnv, inferred: true };
+      };
+
+      const buildExperiencesList = (
+        orderGrants: any[],
+        ordSnapshot: any,
+        itemSnapshot: any
+      ): Array<{ id: number; title: string }> => {
+        const seen = new Map<number, string>();
+        for (const g of orderGrants) {
+          const id = Number(g.experience_id);
+          if (id) seen.set(id, expTitleMap.get(id) || `Experiência #${id}`);
+        }
+        const snapshots = [
+          ...(Array.isArray(ordSnapshot) ? ordSnapshot : []),
+          ...(Array.isArray(itemSnapshot) ? itemSnapshot : []),
+        ];
+        for (const entry of snapshots) {
+          const id = Number(typeof entry === 'object' ? (entry?.experience_id ?? entry?.id) : entry);
+          if (id && !seen.has(id)) {
+            const snapTitle = typeof entry === 'object' ? (entry?.title || entry?.experience_title) : null;
+            seen.set(id, snapTitle || expTitleMap.get(id) || `Experiência #${id}`);
+          }
+        }
+        return Array.from(seen.entries()).map(([id, title]) => ({ id, title }));
+      };
+
       if (!sb) {
         const payments = IN_MEMORY_ORDERS
           .filter(o => o.payment)
-          .map(o => ({
-            ...o.payment,
-            order_id: o.id,
-            user: o.user,
-            order_total: o.total_amount,
-          }));
+          .map(o => {
+            const p: any = o.payment!;
+            const gw = p.gateway_response || {};
+            const { env, inferred } = resolveEnvFromGateway(gw);
+            const orderGrants = IN_MEMORY_ACCESS_GRANTS.filter(
+              g => g.origin_type === 'purchase' && Number(g.origin_id) === Number(o.id)
+            );
+            const otherActiveGrantsCount = IN_MEMORY_ACCESS_GRANTS.filter(
+              g =>
+                Number(g.user_id) === Number(o.user_id) &&
+                g.status === 'active' &&
+                !(g.origin_type === 'purchase' && Number(g.origin_id) === Number(o.id))
+            ).length;
+            const firstItem = Array.isArray(o.items) ? o.items[0] : null;
+            const experiences = buildExperiencesList(
+              orderGrants,
+              (o as any).granted_experiences_snapshot,
+              (firstItem as any)?.granted_experiences_snapshot
+            );
+            const productTitle =
+              (o as any).product_title_snapshot ||
+              (firstItem as any)?.product_title_snapshot ||
+              (o as any).offer_title_snapshot ||
+              (experiences.length > 0 ? experiences.map(e => e.title).join(', ') : `Pedido #${o.id}`);
+
+            return {
+              ...p,
+              order_id: o.id,
+              reference: buildOrderReference(o.id),
+              user: o.user || null,
+              order_total: o.total_amount,
+              order_status: o.status,
+              installments: Number(p.installments || (o as any).installments_chosen || 1),
+              product_title: productTitle,
+              offer_title: (o as any).offer_title_snapshot || (firstItem as any)?.offer_title_snapshot || null,
+              experiences,
+              gateway_environment: env,
+              is_sandbox: env !== 'production',
+              environment_inferred: inferred,
+              return_code: gw.returnCode || gw.return_code || null,
+              return_message: gw.returnMessage || gw.return_message || null,
+              refund_id: gw.refundId || gw.refund_id || null,
+              authorization_code: gw.authorizationCode || gw.authorization_code || null,
+              nsu: gw.nsu || null,
+              order_grants: orderGrants.map(g => ({
+                id: g.id,
+                experience_id: g.experience_id,
+                experience_title: expTitleMap.get(Number(g.experience_id)) || `Experiência #${g.experience_id}`,
+                status: g.status,
+                origin_type: g.origin_type,
+                origin_id: g.origin_id,
+              })),
+              other_active_grants_count: otherActiveGrantsCount,
+            };
+          });
         return res.json(payments);
       }
 
-      const [{ data: payments, error }, { data: orders }, { data: users }] = await Promise.all([
+      const [{ data: payments, error }, { data: orders }, { data: orderItems }, { data: users }, { data: grants }] = await Promise.all([
         sb.from('payments').select('*').order('created_at', { ascending: false }),
-        sb.from('orders').select('id, user_id, total_amount, status'),
+        sb.from('orders').select('id, user_id, product_id, offer_id, status, product_title_snapshot, offer_title_snapshot, total_amount, installments_chosen, granted_experiences_snapshot, created_at'),
+        sb.from('order_items').select('order_id, product_id, product_title_snapshot, offer_title_snapshot, granted_experiences_snapshot'),
         sb.from('users').select('id, name, email'),
+        sb.from('access_grants').select('id, user_id, experience_id, status, origin_type, origin_id'),
       ]);
 
       if (error) return res.status(500).json({ error: error.message });
 
       const orderMap = new Map<number, any>((orders || []).map((o: any) => [Number(o.id), o]));
+      const itemsByOrder = new Map<number, any[]>();
+      for (const it of orderItems || []) {
+        const oid = Number(it.order_id);
+        if (!itemsByOrder.has(oid)) itemsByOrder.set(oid, []);
+        itemsByOrder.get(oid)!.push(it);
+      }
       const userMap = new Map<number, any>((users || []).map((u: any) => [Number(u.id), u]));
 
       const enriched = (payments || []).map((p: any) => {
         const ord = orderMap.get(Number(p.order_id));
         const usr = ord ? userMap.get(Number(ord.user_id)) : null;
+        const ordItems = itemsByOrder.get(Number(p.order_id)) || [];
+        const firstItem = ordItems[0] || null;
+        const gw = p.gateway_response && typeof p.gateway_response === 'object' ? p.gateway_response : {};
+        const { env, inferred } = resolveEnvFromGateway(gw);
+
+        const orderGrants = (grants || []).filter(
+          (g: any) => g.origin_type === 'purchase' && Number(g.origin_id) === Number(p.order_id)
+        );
+        const otherActiveGrantsCount = ord
+          ? (grants || []).filter(
+              (g: any) =>
+                Number(g.user_id) === Number(ord.user_id) &&
+                g.status === 'active' &&
+                !(g.origin_type === 'purchase' && Number(g.origin_id) === Number(p.order_id))
+            ).length
+          : 0;
+
+        const experiences = buildExperiencesList(
+          orderGrants,
+          ord?.granted_experiences_snapshot,
+          firstItem?.granted_experiences_snapshot
+        );
+        const productTitle =
+          ord?.product_title_snapshot ||
+          firstItem?.product_title_snapshot ||
+          ord?.offer_title_snapshot ||
+          firstItem?.offer_title_snapshot ||
+          (experiences.length > 0 ? experiences.map(e => e.title).join(', ') : `Pedido #${p.order_id}`);
+
         return {
           ...p,
+          reference: buildOrderReference(p.order_id),
           user: usr || null,
           order_total: ord?.total_amount ?? p.amount,
+          order_status: ord?.status || null,
+          installments: Number(p.installments || ord?.installments_chosen || 1),
+          product_title: productTitle,
+          offer_title: ord?.offer_title_snapshot || firstItem?.offer_title_snapshot || null,
+          experiences,
+          gateway_environment: env,
+          is_sandbox: env !== 'production',
+          environment_inferred: inferred,
+          return_code: gw.returnCode || gw.return_code || null,
+          return_message: gw.returnMessage || gw.return_message || null,
+          refund_id: gw.refundId || gw.refund_id || null,
+          authorization_code: gw.authorizationCode || gw.authorization_code || null,
+          nsu: gw.nsu || null,
+          order_grants: orderGrants.map((g: any) => ({
+            id: g.id,
+            experience_id: g.experience_id,
+            experience_title: expTitleMap.get(Number(g.experience_id)) || `Experiência #${g.experience_id}`,
+            status: g.status,
+            origin_type: g.origin_type,
+            origin_id: g.origin_id,
+          })),
+          other_active_grants_count: otherActiveGrantsCount,
         };
       });
 
@@ -2095,8 +2258,10 @@ export function createAdminRouter(
         }
         const targetOrderId = localPayment?.order_id ? Number(localPayment.order_id) : inferredOrderId;
         if (targetOrderId) {
+          const allExps = await pedagogicalStore.getAllExperiences({ includeUnpublished: true });
+          const expTitleMap = new Map<number, string>((allExps || []).map((e: any) => [Number(e.id), String(e.title || '')]));
           const [{ data: ord }, { data: pByOrder }, { data: grants }] = await Promise.all([
-            sb.from('orders').select('id, user_id, status, total_amount, installments_chosen, created_at').eq('id', targetOrderId).maybeSingle(),
+            sb.from('orders').select('id, user_id, status, product_title_snapshot, offer_title_snapshot, total_amount, installments_chosen, created_at').eq('id', targetOrderId).maybeSingle(),
             localPayment
               ? Promise.resolve({ data: localPayment })
               : sb.from('payments').select('*').eq('order_id', targetOrderId).order('id', { ascending: false }).limit(1).maybeSingle(),
@@ -2104,13 +2269,17 @@ export function createAdminRouter(
           ]);
           const paymentRow = pByOrder || localPayment || null;
           if (ord || paymentRow) {
+            const gw = paymentRow?.gateway_response && typeof paymentRow.gateway_response === 'object' ? paymentRow.gateway_response : {};
             localRecord = {
               order_id: ord?.id || paymentRow?.order_id || targetOrderId,
               order_status: ord?.status || null,
+              product_title: ord?.product_title_snapshot || ord?.offer_title_snapshot || null,
               total_amount: ord ? Number(ord.total_amount) : paymentRow ? Number(paymentRow.amount) : null,
               payment_id: paymentRow?.id || null,
               payment_status: paymentRow?.status || null,
               gateway_transaction_id: paymentRow?.gateway_transaction_id || null,
+              return_code: gw.returnCode || gw.return_code || null,
+              refund_id: gw.refundId || gw.refund_id || null,
               paid_at: paymentRow?.paid_at || null,
               refunded_at: paymentRow?.refunded_at || null,
               active_grants_count: (grants || []).filter((g: any) => g.status === 'active').length,
@@ -2118,12 +2287,15 @@ export function createAdminRouter(
               grants: (grants || []).map((g: any) => ({
                 id: g.id,
                 experience_id: g.experience_id,
+                experience_title: expTitleMap.get(Number(g.experience_id)) || `Experiência #${g.experience_id}`,
                 status: g.status,
               })),
             };
           }
         }
       } else {
+        const allExps = await pedagogicalStore.getAllExperiences({ includeUnpublished: true });
+        const expTitleMap = new Map<number, string>((allExps || []).map((e: any) => [Number(e.id), String(e.title || '')]));
         const memOrder = IN_MEMORY_ORDERS.find(
           o =>
             (inferredOrderId && Number(o.id) === inferredOrderId) ||
@@ -2133,18 +2305,27 @@ export function createAdminRouter(
           const grants = IN_MEMORY_ACCESS_GRANTS.filter(
             g => g.origin_type === 'purchase' && Number(g.origin_id) === Number(memOrder.id)
           );
+          const gw = (memOrder.payment as any)?.gateway_response || {};
           localRecord = {
             order_id: memOrder.id,
             order_status: memOrder.status,
+            product_title: (memOrder as any).product_title_snapshot || (memOrder as any).offer_title_snapshot || null,
             total_amount: Number(memOrder.total_amount),
             payment_id: memOrder.payment?.id || null,
             payment_status: memOrder.payment?.status || null,
             gateway_transaction_id: memOrder.payment?.gateway_transaction_id || null,
+            return_code: gw.returnCode || gw.return_code || null,
+            refund_id: gw.refundId || gw.refund_id || null,
             paid_at: memOrder.payment?.paid_at || null,
             refunded_at: (memOrder.payment as any)?.refunded_at || null,
             active_grants_count: grants.filter(g => g.status === 'active').length,
             revoked_grants_count: grants.filter(g => g.status === 'revoked').length,
-            grants: grants.map(g => ({ id: g.id, experience_id: g.experience_id, status: g.status })),
+            grants: grants.map(g => ({
+              id: g.id,
+              experience_id: g.experience_id,
+              experience_title: expTitleMap.get(Number(g.experience_id)) || `Experiência #${g.experience_id}`,
+              status: g.status,
+            })),
           };
         }
       }
@@ -2391,6 +2572,19 @@ export function createAdminRouter(
       if (refundResult.success) {
         order.payment.status = 'refunded';
         (order.payment as any).refunded_at = new Date().toISOString();
+        (order.payment as any).gateway_response = {
+          ...((order.payment as any).gateway_response || {}),
+          provider: refundResult.provider || 'rede',
+          environment: refundResult.environment,
+          isSandbox: refundResult.isSandbox,
+          financialMode: refundResult.financialMode,
+          transactionId: refundResult.transactionId || tid,
+          refundId: refundResult.refundId || null,
+          nsu: refundResult.nsu || null,
+          status: refundResult.status || 'Refunded',
+          returnCode: refundResult.returnCode || null,
+          returnMessage: refundResult.returnMessage || null,
+        };
         order.status = 'refunded';
         order.updated_at = new Date().toISOString();
 

@@ -32,6 +32,13 @@ import {
   executeProtectedCardSubmit,
   filterEnabledPaymentMethods,
 } from '../src/lib/checkoutCardSecurity.js';
+import {
+  computeSeparatedPaymentKpis,
+  filterAdminPayments,
+  isPaymentRefundEligible,
+  normalizePaymentStatus,
+  resolvePaymentEnvironment,
+} from '../src/lib/adminPaymentsUtils.js';
 
 function createTestIdempotency(overrides: Partial<PaymentIdempotencyOptions> = {}) {
   const executor = overrides.executor || new InMemoryRedisExecutor({ nowProvider: overrides.nowProvider });
@@ -4461,6 +4468,414 @@ describe('Preview Homologation & Catálogo de Experiências', () => {
     }
   });
 });
+
+function createAdminPaymentsMockSupabase() {
+  const users = [
+    { id: 42, name: 'Mariana Silva', email: 'mariana@exemplo.com', role: 'student' },
+    { id: 43, name: 'Clara Souza', email: 'clara@exemplo.com', role: 'student' },
+  ];
+  const orders = [
+    {
+      id: 701,
+      user_id: 42,
+      status: 'paid',
+      product_title_snapshot: 'Jornada Despertar',
+      offer_title_snapshot: 'Oferta Padrão',
+      total_amount: 497,
+      installments_chosen: 3,
+      granted_experiences_snapshot: [{ id: 1, title: 'Jornada Despertar Interior' }],
+      created_at: '2026-12-01T14:00:00.000Z',
+    },
+    {
+      id: 702,
+      user_id: 43,
+      status: 'pending',
+      product_title_snapshot: 'Clube Meditação',
+      offer_title_snapshot: null,
+      total_amount: 197,
+      installments_chosen: 1,
+      granted_experiences_snapshot: [{ id: 2, title: 'Santuário de Meditações' }],
+      created_at: '2026-12-02T10:00:00.000Z',
+    },
+  ];
+  const orderItems = [
+    {
+      order_id: 701,
+      product_id: 100,
+      product_title_snapshot: 'Jornada Despertar',
+      offer_title_snapshot: 'Oferta Padrão',
+      granted_experiences_snapshot: [{ id: 1, title: 'Jornada Despertar Interior' }],
+    },
+    {
+      order_id: 702,
+      product_id: 101,
+      product_title_snapshot: 'Clube Meditação',
+      offer_title_snapshot: null,
+      granted_experiences_snapshot: [{ id: 2, title: 'Santuário de Meditações' }],
+    },
+  ];
+  const payments = [
+    {
+      id: 9001,
+      order_id: 701,
+      provider: 'rede',
+      payment_method: 'credit_card',
+      installments: 3,
+      status: 'completed',
+      amount: 497,
+      gateway_transaction_id: '100124000000007701',
+      gateway_response: {
+        provider: 'rede',
+        environment: 'sandbox',
+        isSandbox: true,
+        returnCode: '00',
+        returnMessage: 'Success.',
+        authorizationCode: '771122',
+        nsu: '009988',
+      },
+      paid_at: '2026-12-01T14:00:05.000Z',
+      refunded_at: null,
+      created_at: '2026-12-01T14:00:00.000Z',
+    },
+    {
+      id: 9002,
+      order_id: 702,
+      provider: 'rede',
+      payment_method: 'pix',
+      installments: 1,
+      status: 'failed',
+      amount: 197,
+      gateway_transaction_id: '100124000000007702',
+      gateway_response: {
+        provider: 'rede',
+        environment: 'production',
+        isSandbox: false,
+        returnCode: '51',
+        returnMessage: 'Insufficient funds.',
+      },
+      paid_at: null,
+      refunded_at: null,
+      created_at: '2026-12-02T10:00:05.000Z',
+    },
+  ];
+  const accessGrants = [
+    { id: 1001, user_id: 42, experience_id: 1, origin_type: 'purchase', origin_id: 701, status: 'active' },
+    { id: 1002, user_id: 42, experience_id: 2, origin_type: 'manual_grant', origin_id: null, status: 'active' },
+  ];
+  const auditInserts: any[] = [];
+
+  const tables: Record<string, any[]> = {
+    users,
+    orders,
+    order_items: orderItems,
+    payments,
+    access_grants: accessGrants,
+    audit_logs: auditInserts,
+  };
+
+  const makeChain = (table: string) => {
+    const filters: Array<(row: any) => boolean> = [];
+    let limitN: number | null = null;
+
+    const exec = async () => {
+      let rows = (tables[table] || []).filter(r => filters.every(fn => fn(r)));
+      if (limitN !== null) rows = rows.slice(0, limitN);
+      return { data: rows, error: null };
+    };
+
+    const chain: any = {
+      select() {
+        return chain;
+      },
+      eq(col: string, val: any) {
+        filters.push(r => String(r[col]) === String(val));
+        return chain;
+      },
+      in(col: string, vals: any[]) {
+        const set = new Set(vals.map(String));
+        filters.push(r => set.has(String(r[col])));
+        return chain;
+      },
+      order() {
+        return chain;
+      },
+      limit(n: number) {
+        limitN = n;
+        return chain;
+      },
+      async maybeSingle() {
+        const res = await exec();
+        return { data: res.data[0] || null, error: null };
+      },
+      async insert(rows: any[]) {
+        if (table === 'audit_logs') auditInserts.push(...rows);
+        return { data: rows, error: null };
+      },
+      then(resolve: any, reject?: any) {
+        return exec().then(resolve, reject);
+      },
+    };
+    return chain;
+  };
+
+  return {
+    state: { orders, payments, accessGrants, auditInserts },
+    client: {
+      from(table: string) {
+        return makeChain(table);
+      },
+      async rpc(fnName: string, args: any) {
+        if (fnName !== 'refund_order_payment') return { data: null, error: { message: 'Unknown RPC' } };
+        const payload = args?.p_payload || {};
+        const payment = payments.find(p => Number(p.id) === Number(payload.payment_id));
+        if (!payment) return { data: null, error: { message: 'Payment not found' } };
+        payment.status = 'refunded';
+        payment.refunded_at = new Date().toISOString();
+        payment.gateway_response = payload.gateway_response || payment.gateway_response;
+
+        const order = orders.find(o => Number(o.id) === Number(payment.order_id));
+        if (order) order.status = 'refunded';
+
+        const affected: number[] = [];
+        let revoked = 0;
+        for (const g of accessGrants) {
+          if (g.origin_type === 'purchase' && Number(g.origin_id) === Number(payment.order_id) && g.status === 'active') {
+            g.status = 'revoked';
+            revoked++;
+            affected.push(g.experience_id);
+          }
+        }
+        return {
+          data: {
+            payment_id: payment.id,
+            order_id: payment.order_id,
+            status: 'refunded',
+            revoked_grants_count: revoked,
+            affected_experience_ids: affected,
+          },
+          error: null,
+        };
+      },
+    },
+  };
+}
+
+describe('Fase 1.7 — Central de Pagamentos no Painel Administrativo (/manage?tab=payments)', () => {
+  it('46. GET /api/admin/payments restringe acesso apenas a admin (403 para teacher), retorna metadados enriquecidos e reflete estorno seletivo', async () => {
+    const mock = createAdminPaymentsMockSupabase();
+
+    const redeService = new RedePaymentService({
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/oauth2/token')) {
+          return jsonResponse({ access_token: 'tok-f17', expires_in: 1440 });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions/100124000000007701')) {
+          return jsonResponse({
+            authorization: {
+              tid: '100124000000007701',
+              reference: 'ORD-701',
+              status: 'Approved',
+              returnCode: '00',
+              returnMessage: 'Success.',
+              amount: 49700,
+            },
+          });
+        }
+        if (method === 'GET' && url.includes('/v2/transactions?reference=ORD-701')) {
+          return jsonResponse({
+            authorization: {
+              tid: '100124000000007701',
+              reference: 'ORD-701',
+              status: 'Approved',
+              returnCode: '00',
+              amount: 49700,
+            },
+          });
+        }
+        if (method === 'POST' && url.includes('/v2/transactions/100124000000007701/refunds')) {
+          return jsonResponse({
+            tid: '100124000000007701',
+            refundId: 'REF-F17-701',
+            returnCode: '359',
+            returnMessage: 'Refunded.',
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+      envProvider: () => ({
+        REDE_ENVIRONMENT: 'sandbox',
+        REDE_MERCHANT_ID: '37451853',
+        REDE_CLIENT_ID: '37451853',
+        REDE_CLIENT_SECRET: 'secret',
+      }),
+    });
+
+    const teacherForbiddenMiddleware = (_req: any, res: any) =>
+      res.status(403).json({ error: 'Acesso restrito a administradoras.' });
+    const fakeTeacherMiddleware = (req: any, _res: any, next: any) => {
+      req.user = { id: 99, email: 'prof@exemplo.com', role: 'teacher', name: 'Professora' };
+      next();
+    };
+
+    await withTestServer(
+      app => {
+        app.use(
+          '/api/admin',
+          createAdminRouter(() => mock.client, [], fakeAdminMiddleware, fakeAdminMiddleware, { redeService })
+        );
+        app.use(
+          '/api/teacher-admin',
+          createAdminRouter(() => mock.client, [], teacherForbiddenMiddleware, fakeTeacherMiddleware, { redeService })
+        );
+      },
+      async baseUrl => {
+        // 1) Teacher NÃO pode acessar /payments, /payments/rede/lookup nem /payments/:id/refund
+        const teacherPaymentsRes = await fetch(`${baseUrl}/api/teacher-admin/payments`);
+        assert.equal(teacherPaymentsRes.status, 403);
+
+        // 2) Admin recebe lista enriquecida com referência ORD-, produto, parcelas, ambiente e grants vinculados
+        const listRes = await fetch(`${baseUrl}/api/admin/payments`);
+        const listBody = await listRes.json();
+        assert.equal(listRes.status, 200);
+        assert.equal(listBody.length, 2);
+
+        const p701 = listBody.find((p: any) => p.order_id === 701);
+        assert.equal(p701.reference, 'ORD-701');
+        assert.equal(p701.product_title, 'Jornada Despertar');
+        assert.equal(p701.user.email, 'mariana@exemplo.com');
+        assert.equal(p701.installments, 3);
+        assert.equal(p701.gateway_environment, 'sandbox');
+        assert.equal(p701.is_sandbox, true);
+        assert.equal(p701.return_code, '00');
+        assert.equal(p701.order_grants.length, 1);
+        assert.equal(p701.order_grants[0].status, 'active');
+        assert.equal(p701.other_active_grants_count, 1);
+
+        const p702 = listBody.find((p: any) => p.order_id === 702);
+        assert.equal(p702.gateway_environment, 'production');
+        assert.equal(p702.is_sandbox, false);
+        assert.equal(p702.status, 'failed');
+
+        // 3) Estorno administrativo via POST /api/admin/payments/9001/refund revoga apenas grant do pedido 701
+        const refundRes = await fetch(`${baseUrl}/api/admin/payments/9001/refund`, { method: 'POST' });
+        const refundBody = await refundRes.json();
+        assert.equal(refundRes.status, 200);
+        assert.equal(refundBody.refund.returnCode, '359');
+        assert.equal(refundBody.refund.refundId, 'REF-F17-701');
+        assert.equal(refundBody.grants_revoked, 1);
+
+        // Grant manual (1002) permanece ativo
+        assert.equal(mock.state.accessGrants.find(g => g.id === 1001)?.status, 'revoked');
+        assert.equal(mock.state.accessGrants.find(g => g.id === 1002)?.status, 'active');
+
+        // Listagem atualizada reflete refundId, código 359 e status estornado
+        const afterListRes = await fetch(`${baseUrl}/api/admin/payments`);
+        const afterList = await afterListRes.json();
+        const p701After = afterList.find((p: any) => p.order_id === 701);
+        assert.equal(p701After.status, 'refunded');
+        assert.equal(p701After.order_status, 'refunded');
+        assert.equal(p701After.return_code, '359');
+        assert.equal(p701After.refund_id, 'REF-F17-701');
+        assert.equal(p701After.order_grants[0].status, 'revoked');
+        assert.equal(p701After.other_active_grants_count, 1);
+      }
+    );
+  });
+
+  it('47. Utilitários da Central de Pagamentos separam KPIs Sandbox vs Production, aplicam busca/filtros e validam elegibilidade de estorno', () => {
+    const fixedNow = new Date('2026-12-03T12:00:00.000Z');
+    const dataset: any[] = [
+      {
+        id: 1,
+        order_id: 10,
+        reference: 'ORD-10',
+        status: 'completed',
+        amount: 500,
+        gateway_transaction_id: 'TID-PROD-10',
+        gateway_environment: 'production',
+        is_sandbox: false,
+        product_title: 'Formação Completa',
+        user: { name: 'Ana Paula', email: 'ana@prod.com' },
+        paid_at: '2026-12-03T10:00:00.000Z',
+        created_at: '2026-12-03T10:00:00.000Z',
+      },
+      {
+        id: 2,
+        order_id: 11,
+        reference: 'ORD-11',
+        status: 'refunded',
+        amount: 200,
+        gateway_transaction_id: 'TID-PROD-11',
+        gateway_environment: 'production',
+        is_sandbox: false,
+        product_title: 'Workshop Ao Vivo',
+        user: { name: 'Beatriz Lima', email: 'bia@prod.com' },
+        created_at: '2026-11-28T10:00:00.000Z',
+      },
+      {
+        id: 3,
+        order_id: 12,
+        reference: 'ORD-12',
+        status: 'failed',
+        amount: 150,
+        gateway_transaction_id: 'TID-SBX-12',
+        gateway_environment: 'sandbox',
+        is_sandbox: true,
+        product_title: 'Teste Sandbox Negado',
+        user: { name: 'Carla Teste', email: 'carla@sandbox.com' },
+        created_at: '2026-12-02T10:00:00.000Z',
+      },
+      {
+        id: 4,
+        order_id: 13,
+        reference: 'ORD-13',
+        status: 'pending',
+        amount: 99,
+        gateway_transaction_id: 'PIX-SANDBOX-13',
+        gateway_environment: 'sandbox',
+        is_sandbox: true,
+        product_title: 'Teste PIX Pendente',
+        user: { name: 'Duda Teste', email: 'duda@sandbox.com' },
+        created_at: '2026-10-01T10:00:00.000Z',
+      },
+    ];
+
+    const kpis = computeSeparatedPaymentKpis(dataset);
+    assert.equal(kpis.production.approvedCount, 1);
+    assert.equal(kpis.production.approvedAmount, 500);
+    assert.equal(kpis.production.refundedCount, 1);
+    assert.equal(kpis.production.refundedAmount, 200);
+    assert.equal(kpis.production.pendingCount, 0);
+    assert.equal(kpis.production.refusedCount, 0);
+
+    assert.equal(kpis.sandbox.approvedCount, 0);
+    assert.equal(kpis.sandbox.pendingCount, 1);
+    assert.equal(kpis.sandbox.refusedCount, 1);
+    assert.equal(kpis.sandbox.refundedAmount, 0);
+
+    // Filtros: busca por TID, referência, aluna, status, ambiente e período
+    assert.equal(filterAdminPayments(dataset, { search: 'ORD-10', now: fixedNow }).length, 1);
+    assert.equal(filterAdminPayments(dataset, { search: 'TID-SBX-12', now: fixedNow }).length, 1);
+    assert.equal(filterAdminPayments(dataset, { search: 'beatriz', now: fixedNow }).length, 1);
+    assert.equal(filterAdminPayments(dataset, { environment: 'production', now: fixedNow }).length, 2);
+    assert.equal(filterAdminPayments(dataset, { status: 'failed', now: fixedNow }).length, 1);
+    assert.equal(filterAdminPayments(dataset, { period: '7d', now: fixedNow }).length, 3);
+    assert.equal(filterAdminPayments(dataset, { period: 'today', now: fixedNow }).length, 1);
+
+    // Elegibilidade de estorno
+    assert.equal(isPaymentRefundEligible(dataset[0]), true);
+    assert.equal(isPaymentRefundEligible(dataset[0], 'Refunded'), false);
+    assert.equal(isPaymentRefundEligible(dataset[0], 'Cancelled'), false);
+    assert.equal(isPaymentRefundEligible(dataset[1]), false);
+    assert.equal(isPaymentRefundEligible(dataset[2]), false);
+    assert.equal(isPaymentRefundEligible({ status: 'completed', gateway_transaction_id: '' }), false);
+    assert.equal(normalizePaymentStatus('denied'), 'failed');
+    assert.equal(resolvePaymentEnvironment({ gateway_response: { environment: 'production' } }), 'production');
+  });
+});
+
 
 
 
